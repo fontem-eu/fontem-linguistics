@@ -33,12 +33,14 @@ class Settings(BaseSettings):
     nebius_api_url: str = Field(default="https://api.studio.nebius.com/v1")
     nebius_api_key: str | None = Field(default=None)
     nebius_chat_model: str = Field(
-        default="deepseek-ai/DeepSeek-V4-Flash-0731",
+        default="deepseek-ai/DeepSeek-V4.1-Flash-1017",
         description=(
-            "Chosen 2026-10-03 over gemma-3-27b-it on 224 prod names and titles, "
-            "judged blind by three models: first with all three (89 vs 80 with the "
-            "neutral judge), half the bad translations, complete JSON every time, "
-            "language detection at least as good; about the same price."
+            "DeepSeek-V4-Flash was chosen 2026-10-03 over gemma-3-27b-it on 224 prod "
+            "names and titles, judged blind by three models: first with all three "
+            "(89 vs 80 with the neutral judge), half the bad translations, complete "
+            "JSON every time, language detection at least as good; about the same "
+            "price. V4.1-Flash-1017 since 2026-12-05, when Nebius withdrew "
+            "V4-Flash-0731 and answered every request for it with 403."
         ),
     )
     # Request parameters the model needs beyond the prompt, merged into every
@@ -50,16 +52,17 @@ class Settings(BaseSettings):
     nebius_max_retries: int = Field(default=3)
 
     # What Nebius lists for the model under GET /v1/models?verbose=true
-    # (2026-10-03: DeepSeek-V4-Flash-0731 $0.14 / $0.28 per million tokens;
-    # gemma-3-27b-it was $0.10 / $0.30). Spend is charged from the usage
-    # block the provider returns, so a wrong price here skews the accounting
-    # but cannot silently uncap it. Change them with the model.
-    nebius_price_input_per_mtok: float = Field(default=0.14)
-    nebius_price_output_per_mtok: float = Field(default=0.28)
+    # (2026-12-05: DeepSeek-V4.1-Flash-1017 $0.30 / $1.20 per million tokens;
+    # V4-Flash-0731 was $0.14 / $0.28, gemma-3-27b-it $0.10 / $0.30). Spend is
+    # charged from the usage block the provider returns, so a wrong price here
+    # skews the accounting but cannot silently uncap it. Change them with the
+    # model.
+    nebius_price_input_per_mtok: float = Field(default=0.30)
+    nebius_price_output_per_mtok: float = Field(default=1.20)
     # Batch inference is billed at half the base price, rounded up to the
     # cent (Nebius batch-inference documentation).
-    nebius_batch_price_input_per_mtok: float = Field(default=0.07)
-    nebius_batch_price_output_per_mtok: float = Field(default=0.14)
+    nebius_batch_price_input_per_mtok: float = Field(default=0.15)
+    nebius_batch_price_output_per_mtok: float = Field(default=0.60)
     nebius_spend_cap_usd_daily: float = Field(
         default=10.0,
         description=(
