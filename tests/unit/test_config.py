@@ -46,7 +46,7 @@ def test_the_nebius_model_comes_with_its_extra_parameters(monkeypatch):
     for name in ("NEBIUS_CHAT_MODEL", "NEBIUS_CHAT_EXTRA"):
         monkeypatch.delenv(name, raising=False)
     s = Settings(_env_file=None, database_url="postgresql://x")
-    assert s.nebius_chat_model == "deepseek-ai/DeepSeek-V4-Flash-0731"
+    assert s.nebius_chat_model == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
     assert s.nebius_chat_extra == {"reasoning_effort": "none"}
     monkeypatch.setenv("NEBIUS_CHAT_MODEL", "google/gemma-3-27b-it")
     monkeypatch.setenv("NEBIUS_CHAT_EXTRA", "{}")

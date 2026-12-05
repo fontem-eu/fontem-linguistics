@@ -23,12 +23,19 @@ nebiusApiUrl: "https://api.studio.nebius.com/v1"
 # its answer off, so it is told reasoning_effort "none" (nebiusChatExtra, merged
 # into every request). Prices are what GET /v1/models lists for it; batch is
 # half. Change all of these together.
-nebiusChatModel: "deepseek-ai/DeepSeek-V4-Flash-0731"
+#
+# V4.1-Flash-1017 since 2026-12-05: Nebius withdrew V4-Flash-0731, and from at
+# least 2026-12-04 21:54 every detection and translation came back 403 "You do
+# not have access to model". Its successor detected 5 of 5 titles and
+# translated one into 6 languages with the same reasoning_effort, at about
+# twice the price. The cache key names the model, so a title is translated
+# again the next time it is asked for, within the daily cap below.
+nebiusChatModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 nebiusChatExtra: '{"reasoning_effort": "none"}'
-nebiusPriceInputPerMtok: "0.14"
-nebiusPriceOutputPerMtok: "0.28"
-nebiusBatchPriceInputPerMtok: "0.07"
-nebiusBatchPriceOutputPerMtok: "0.14"
+nebiusPriceInputPerMtok: "0.30"
+nebiusPriceOutputPerMtok: "1.20"
+nebiusBatchPriceInputPerMtok: "0.15"
+nebiusBatchPriceOutputPerMtok: "0.60"
 # Separate from Mistral's cap. Per pod: replicas x cap is the real ceiling.
 nebiusSpendCapUsdDaily: "10.0"
 # Translation jobs (POST /translate/jobs): "auto" = a Nebius batch, run here
