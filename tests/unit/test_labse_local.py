@@ -1,6 +1,4 @@
-"""LabseLocalBackend — mirror of the MinilmLocalBackend tests, covering
-the added embed_batch path so the new batch-inference code has direct
-unit coverage on both local backends."""
+"""LabseLocalBackend: loading, one text and a batch."""
 from __future__ import annotations
 
 import pytest

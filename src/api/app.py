@@ -10,7 +10,6 @@ from loguru import logger
 from src.api.deps import Services
 from src.api.routes import router
 from src.backends.labse_local import LabseLocalBackend
-from src.backends.minilm_local import MinilmLocalBackend
 from src.backends.mistral import MistralBackend
 from src.backends.nebius import NebiusBackend
 from src.backends.nllb_local import NllbLocalBackend
@@ -76,7 +75,7 @@ def _build_jobs(settings: Settings, cache: PostgresCache,
     )
 
 
-# Startup sequence: six backends, two breakers, two budgets and two
+# Startup sequence: five backends, two breakers, two budgets and two
 # services, in dependency order. The count is the point — splitting it
 # further only moves the locals into a helper with seven parameters.
 @asynccontextmanager
@@ -104,11 +103,6 @@ async def lifespan(  # pylint: disable=too-many-locals
         encoder_id=settings.labse_encoder_id,
         quantize=settings.local_quantize_int8,
     )
-    minilm = MinilmLocalBackend(
-        model_path=settings.minilm_model_path,
-        encoder_id=settings.minilm_encoder_id,
-        quantize=settings.local_quantize_int8,
-    )
 
     def _breaker() -> CircuitBreaker:
         return CircuitBreaker(
@@ -133,29 +127,26 @@ async def lifespan(  # pylint: disable=too-many-locals
         nebius_spend_cap=nebius_spend_cap,
     )
     embedding = EmbeddingService(
-        cache=cache, mistral=mistral, labse=labse, minilm=minilm,
+        cache=cache, mistral=mistral, labse=labse,
         mistral_breaker=breaker, mistral_spend_cap=spend_cap,
     )
     jobs = _build_jobs(settings, cache, translation)
     application.state.services = Services(translation=translation, embedding=embedding,
                                           jobs=jobs)
 
-    # Warm the local encoder-only backends BEFORE opening the port.
-    # First-request cold-start on SentenceTransformer.encode is ~3s for
-    # MiniLM and ~2s for LaBSE; without this preload the first /embed
-    # after every pod restart hangs downstream callers (fontem-api
-    # search falls back to lexical_only after its 3s timeout). NLLB
+    # Warm the local encoder BEFORE opening the port. Its first call takes
+    # ~2s, and without this the first /embed after every pod restart makes
+    # a caller wait for it (the assistant's router gives up after 3s). NLLB
     # is translation-only and heavier; leave it lazy.
-    for name, backend in (("labse", labse), ("minilm", minilm)):
-        try:
-            await backend.embed("warmup")
-            logger.info("{} preload OK", name)
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning("{} preload skipped: {}", name, exc)
+    try:
+        await labse.embed("warmup")
+        logger.info("labse preload OK")
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning("labse preload skipped: {}", exc)
 
     logger.info(
-        "fontem-linguistics ready (mistral={}, nllb={}, labse={}, minilm={})",
-        mistral is not None, True, True, True,
+        "fontem-linguistics ready (mistral={}, nllb={}, labse={})",
+        mistral is not None, True, True,
     )
 
     # Realtime translation jobs run in the pod; a job claimed by a pod that

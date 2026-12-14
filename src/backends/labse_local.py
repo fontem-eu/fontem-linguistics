@@ -1,7 +1,7 @@
 """LaBSE (Language-agnostic BERT Sentence Embeddings) — 768-dim, CPU-OK.
 
-Covers 109 languages, which is why it stays the default for cross-lingual
-comparison even though minilm-local is cheaper per call.
+Covers 109 languages. What compares names across languages uses it: the
+consolidator's matching and the assistant's router.
 
 The loading, quantisation and inference behaviour lives in
 LocalSentenceTransformerBackend; this module carries only what is actually

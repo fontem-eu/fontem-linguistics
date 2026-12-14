@@ -1,14 +1,7 @@
-"""Shared implementation for the local SentenceTransformers backends.
+"""A local SentenceTransformers backend, whichever model it loads.
 
-``labse_local`` and ``minilm_local`` were byte-for-byte the same logic
-apart from their docstrings and the model name in error messages — the
-minilm module said so out loud: *"Same async-load + optional dynamic-int8
-quantise pattern as LabseLocalBackend; if you tune one, tune both."* That
-instruction is the problem: SonarQube measured them at 45% and 39%
-duplication, and "tune both" is the kind of thing that gets half-done.
-
-The two concrete backends now differ only in what they document and the
-label they report in errors, which is all that was ever really different.
+A concrete backend (``labse_local``) adds what it documents and the label
+it reports in errors.
 
 Weights load from a local path populated by the ``mirror-pull``
 InitContainer, never from HuggingFace Hub. The path is version-keyed
@@ -30,8 +23,7 @@ class LocalSentenceTransformerBackend:
     """Async-loading SentenceTransformers backend over a mirrored snapshot.
 
     Subclasses set ``backend_label`` — it prefixes every error so an
-    operator can tell which of the local backends failed without a
-    traceback.
+    operator can tell which backend failed without a traceback.
     """
 
     # Directory holding the HuggingFace snapshot bytes for the mirrored
@@ -111,8 +103,7 @@ class LocalSentenceTransformerBackend:
 
         For CPU inference with SentenceTransformers, a single batched
         encode() runs BLAS-parallel and clears the Python overhead of
-        per-text HTTP + coroutine hops. Empirically ~10x throughput at
-        batch=32 for MiniLM-L12 on a 6-core node.
+        per-text HTTP + coroutine hops.
         """
         await self._ensure_loaded()
         if not texts:
