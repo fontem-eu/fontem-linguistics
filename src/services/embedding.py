@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from loguru import logger
 
 from src.backends.labse_local import LabseLocalBackend
-from src.backends.minilm_local import MinilmLocalBackend
 from src.backends.mistral import MistralBackend, MistralError, MistralTransientError
 from src.cache.postgres import PostgresCache
 from src.domain.models import (
@@ -22,7 +21,7 @@ from src.infra.spend_cap import SpendCap
 
 
 # The same "<backend> backend not configured" sentence was written out at
-# eight call sites across three backends. One helper keeps them from
+# its call sites. One helper keeps them from
 # drifting apart, and means the wording changes in one place.
 def _not_configured(label: str) -> BackendUnavailable:
     """Raised when a backend is selected but was never wired up at startup."""
@@ -34,7 +33,6 @@ class EmbeddingService:
     cache: PostgresCache
     mistral: MistralBackend | None
     labse: LabseLocalBackend | None
-    minilm: MinilmLocalBackend | None
     mistral_breaker: CircuitBreaker
     mistral_spend_cap: SpendCap
 
@@ -111,10 +109,6 @@ class EmbeddingService:
             if self.labse is None:
                 raise _not_configured("labse-local")
             return await self.labse.embed_batch(texts)
-        if backend is EmbeddingBackend.MINILM_LOCAL:
-            if self.minilm is None:
-                raise _not_configured("minilm-local")
-            return await self.minilm.embed_batch(texts)
         # Mistral: no server-side batch; loop with per-text /embed. Still
         # saves the HTTP overhead on the linguistics ↔ client hop.
         return [await self._call_backend(t, backend) for t in texts]
@@ -136,10 +130,6 @@ class EmbeddingService:
             if self.labse is None:
                 raise _not_configured("labse-local")
             return self.labse.encoder_id
-        if backend is EmbeddingBackend.MINILM_LOCAL:
-            if self.minilm is None:
-                raise _not_configured("minilm-local")
-            return self.minilm.encoder_id
         raise BackendUnavailable(f"unknown embedding backend: {backend!r}")
 
     async def _call_backend(self, text: str, backend: EmbeddingBackend) -> list[float]:
@@ -147,8 +137,6 @@ class EmbeddingService:
             return await self._call_mistral(text)
         if backend is EmbeddingBackend.LABSE_LOCAL:
             return await self._call_labse(text)
-        if backend is EmbeddingBackend.MINILM_LOCAL:
-            return await self._call_minilm(text)
         raise BackendUnavailable(f"unknown embedding backend: {backend!r}")
 
     async def _call_mistral(self, text: str) -> list[float]:
@@ -174,8 +162,3 @@ class EmbeddingService:
         if self.labse is None:
             raise _not_configured("labse-local")
         return await self.labse.embed(text)
-
-    async def _call_minilm(self, text: str) -> list[float]:
-        if self.minilm is None:
-            raise _not_configured("minilm-local")
-        return await self.minilm.embed(text)

@@ -90,7 +90,7 @@ def _build_app(breaker=None, cap=None, pool_ok: bool = True):
         mistral_breaker=b, mistral_spend_cap=c,
     )
     embedding = EmbeddingService(
-        cache=cache, mistral=mistral, labse=None, minilm=None,
+        cache=cache, mistral=mistral, labse=None,
         mistral_breaker=b, mistral_spend_cap=c,
     )
     app = FastAPI()
@@ -214,7 +214,7 @@ def test_embed_batch_circuit_open_503():
 
 
 def test_embed_batch_unconfigured_backend_503():
-    """labse/minilm are None in this harness — the same shape as a pod
+    """labse is None in this harness — the same shape as a pod
     deployed without the local model mirror."""
     app, _ = _build_app()
     r = TestClient(app).post("/embed_batch", json={

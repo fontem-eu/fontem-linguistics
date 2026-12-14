@@ -1,10 +1,9 @@
 """LocalSentenceTransformerBackend — the shared local-embedding base.
 
-labse-local and minilm-local were duplicate implementations; they are now
-one. That makes the load path worth testing directly rather than twice
-over: it lazily pulls a several-hundred-MB model into RSS, and the
-double-checked lock around it is what stops two concurrent /embed
-requests loading it twice on a memory-capped pod.
+The load path is worth testing directly: it lazily pulls a
+several-hundred-MB model into RSS, and the double-checked lock around it is
+what stops two concurrent /embed requests loading it twice on a
+memory-capped pod.
 
 torch and sentence_transformers are stubbed via sys.modules — the import
 happens inside _ensure_loaded precisely so the package stays importable

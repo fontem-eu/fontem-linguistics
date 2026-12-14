@@ -51,8 +51,6 @@ spec:
               targets = [
                   (os.environ["LABSE_REPO"], os.environ["LABSE_REV"],
                    os.environ["LABSE_MODEL_PATH"]),
-                  (os.environ["MINILM_REPO"], os.environ["MINILM_REV"],
-                   os.environ["MINILM_MODEL_PATH"]),
               ]
               for repo, rev, dest in targets:
                   # A marker written only after the whole snapshot landed.
@@ -92,12 +90,6 @@ spec:
               value: {{ .Values.labseHfRevision | default "836121a0533e5664b21c7aacc5d22951f2b8b25b" | quote }}
             - name: LABSE_MODEL_PATH
               value: "{{ .Values.localModelsPath }}/labse-{{ .Values.labseMirrorVersion }}"
-            - name: MINILM_REPO
-              value: {{ .Values.minilmHfRepo | default "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2" | quote }}
-            - name: MINILM_REV
-              value: {{ .Values.minilmHfRevision | default "e8f8c211226b894fcb81acc59f3b34ba3efd5f42" | quote }}
-            - name: MINILM_MODEL_PATH
-              value: "{{ .Values.localModelsPath }}/minilm-{{ .Values.minilmMirrorVersion }}"
           resources:
             requests: { cpu: "200m", memory: "512Mi" }
             limits:   { cpu: "1",    memory: "4Gi" }
@@ -190,12 +182,6 @@ spec:
               value: "{{ .Values.localModelsPath }}/labse-{{ .Values.labseMirrorVersion }}"
             - name: LABSE_ENCODER_ID
               value: {{ .Values.labseEncoderId | quote }}
-            - name: MINILM_MODEL
-              value: {{ .Values.minilmModel | quote }}
-            - name: MINILM_MODEL_PATH
-              value: "{{ .Values.localModelsPath }}/minilm-{{ .Values.minilmMirrorVersion }}"
-            - name: MINILM_ENCODER_ID
-              value: {{ .Values.minilmEncoderId | quote }}
             - name: LOCAL_MODELS_PATH
               value: {{ .Values.localModelsPath | quote }}
             - name: INPROCESS_LRU_SIZE

@@ -40,10 +40,9 @@ def _cache(monkeypatch):
 
     monkeypatch.setattr(app_module.PostgresCache, "connect", staticmethod(connect))
     monkeypatch.setattr(app_module, "_ensure_schema", no_schema)
-    # Startup warms the local encoders and tolerates a failure; failing fast
+    # Startup warms the local encoder and tolerates a failure; failing fast
     # keeps it from reaching for weights.
     monkeypatch.setattr(app_module.LabseLocalBackend, "embed", no_weights)
-    monkeypatch.setattr(app_module.MinilmLocalBackend, "embed", no_weights)
     return cache
 
 

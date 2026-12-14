@@ -46,22 +46,6 @@ class FakeMistral:
         return list(self.vector)
 
 
-class _FakeMinilm:
-    def __init__(self, vec=None, encoder_id="minilm@1.0.0-test000"):
-        self.vec = vec or [0.2] * 384
-        self.call_count = 0
-        self.batch_calls: list[list[str]] = []
-        self.encoder_id = encoder_id
-
-    async def embed(self, text):
-        self.call_count += 1
-        return list(self.vec)
-
-    async def embed_batch(self, texts):
-        self.batch_calls.append(list(texts))
-        return [list(self.vec) for _ in texts]
-
-
 class _FakeLabse:
     def __init__(self, vec=None, encoder_id="labse@1.0.0-test000"):
         self.vec = vec or [0.1] * 768
@@ -78,12 +62,11 @@ class _FakeLabse:
         return [list(self.vec) for _ in texts]
 
 
-def _mk(cache=None, mistral=None, labse=None, minilm=None) -> EmbeddingService:
+def _mk(cache=None, mistral=None, labse=None) -> EmbeddingService:
     return EmbeddingService(
         cache=cache or FakeCache(),
         mistral=mistral,
         labse=labse,
-        minilm=minilm,
         mistral_breaker=CircuitBreaker(),
         mistral_spend_cap=SpendCap(daily_cap_usd=10.0),
     )
@@ -180,7 +163,7 @@ async def test_transient_failure_releases_reservation():
     mistral = FakeMistral(raises=MistralTransientError("x"))
     cap = SpendCap(daily_cap_usd=10.0)
     svc = EmbeddingService(
-        cache=FakeCache(), mistral=mistral, labse=None, minilm=None,
+        cache=FakeCache(), mistral=mistral, labse=None,
         mistral_breaker=CircuitBreaker(failure_threshold=1.0, min_requests=1000),
         mistral_spend_cap=cap,
     )
@@ -244,20 +227,6 @@ async def test_embed_batch_mistral_falls_back_per_text():
     assert len(r) == 2
     assert all(x.encoder_id == mistral.embed_encoder_id for x in r)
     assert mistral.call_count == 2
-
-async def test_embed_batch_minilm_backend():
-    """MiniLM branch in _call_backend_batch is exercised."""
-    minilm = _FakeMinilm()
-    svc = _mk(minilm=minilm)
-    r = await svc.embed_batch(["hola", "adios"], EmbeddingBackend.MINILM_LOCAL)
-    assert [x.dim for x in r] == [384, 384]
-    assert minilm.batch_calls == [["hola", "adios"]]
-
-
-async def test_embed_batch_minilm_unavailable_when_none():
-    svc = _mk(minilm=None)
-    with pytest.raises(BackendUnavailable):
-        await svc.embed_batch(["x"], EmbeddingBackend.MINILM_LOCAL)
 
 
 async def test_embed_batch_mistral_unavailable_when_none():
