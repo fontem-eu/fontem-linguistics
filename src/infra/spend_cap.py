@@ -203,9 +203,10 @@ class SpendCap:
             return self.spent_usd
 
     async def status(self) -> dict[str, Any]:
-        day = self.today()
-        return _status(self.backend, self._by_day.get(day, 0.0), self._month(day),
-                       self.daily_cap_usd, self.monthly_cap_usd)
+        async with self._lock:
+            day = self.today()
+            return _status(self.backend, self._by_day.get(day, 0.0), self._month(day),
+                           self.daily_cap_usd, self.monthly_cap_usd)
 
     async def exhausted(self) -> str | None:
         status = await self.status()
