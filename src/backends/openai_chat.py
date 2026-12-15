@@ -15,6 +15,7 @@ import asyncio
 import json
 import random
 import re
+from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 import httpx
@@ -357,29 +358,46 @@ async def post_with_retries(  # pylint: disable=too-many-arguments,too-many-posi
     ``throttle`` is awaited before every attempt (a requests-per-minute
     limit), and a 429's Retry-After is waited out rather than guessed at.
     """
+    errors = _Errors(transient_cls, error_cls, refused_cls or error_cls, refusals)
     last_exc: Exception | None = None
-    wait_s = 0.0
     for attempt in range(max_retries + 1):
         if throttle is not None:
             await throttle()
-        try:
-            resp = await client.post(path, json=payload)
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
-            last_exc = transient_cls(str(exc))
-        else:
-            if resp.status_code >= 500 or resp.status_code == 429:
-                last_exc = transient_cls(f"status={resp.status_code} body={resp.text[:200]}")
-                wait_s = _retry_after_s(resp) if resp.status_code == 429 else 0.0
-            elif resp.status_code in refusals and refused_cls is not None:
-                raise refused_cls(f"status={resp.status_code} body={resp.text[:200]}")
-            elif resp.status_code >= 400:
-                raise error_cls(f"status={resp.status_code} body={resp.text[:200]}")
-            else:
-                return resp.json()
+        result, last_exc, wait_s = await _attempt(client, path, payload, errors)
+        if last_exc is None:
+            return result
         if attempt < max_retries:
             await asyncio.sleep(max(wait_s, (2 ** attempt) * 0.5 + random.uniform(0, 0.25)))
-            wait_s = 0.0
     raise last_exc if last_exc else error_cls("request failed with no exception recorded")
+
+
+@dataclass(frozen=True)
+class _Errors:
+    """What a failed attempt raises, by kind."""
+    transient: type[Exception]
+    error: type[Exception]
+    refused: type[Exception]
+    refusals: frozenset[int]
+
+
+async def _attempt(client: httpx.AsyncClient, path: str, payload: dict,
+                   errors: _Errors) -> tuple[dict, Exception | None, float]:
+    """One POST: (its JSON, None, 0) on success; (_, the transient failure,
+    seconds to wait) when it is worth trying again; raises when it is not."""
+    try:
+        resp = await client.post(path, json=payload)
+    except (httpx.TimeoutException, httpx.TransportError) as exc:
+        return {}, errors.transient(str(exc)), 0.0
+    detail = f"status={resp.status_code} body={resp.text[:200]}"
+    if resp.status_code >= 500:
+        return {}, errors.transient(detail), 0.0
+    if resp.status_code == 429:
+        return {}, errors.transient(detail), _retry_after_s(resp)
+    if resp.status_code in errors.refusals:
+        raise errors.refused(detail)
+    if resp.status_code >= 400:
+        raise errors.error(detail)
+    return resp.json(), None, 0.0
 
 
 def _retry_after_s(resp: httpx.Response) -> float:
