@@ -151,6 +151,8 @@ spec:
               value: {{ .Values.hostedSpendCapUsdDaily | quote }}
             - name: HOSTED_SPEND_CAP_USD_MONTHLY
               value: {{ .Values.hostedSpendCapUsdMonthly | quote }}
+            - name: HOSTED_MAX_REQUESTS_PER_MINUTE
+              value: {{ .Values.hostedMaxRequestsPerMinute | default "0" | quote }}
             - name: JOB_MODE
               value: {{ .Values.jobMode | quote }}
             - name: JOB_MAX_CONCURRENCY

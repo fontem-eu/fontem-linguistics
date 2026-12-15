@@ -48,6 +48,7 @@ from src.infra.metrics import (
     TRANSLATION_SHORT_RETRIES,
     TRANSLATION_TAGGED_RETRIES,
 )
+from src.infra.rate_limit import RequestRateLimit
 
 
 class HostedError(Exception):
@@ -151,6 +152,8 @@ class HostedBackend:  # pylint: disable=too-many-instance-attributes
     provider: str = "hosted"
     #: Input served from the provider's prompt cache; None prices it as input.
     price_cached_input_per_mtok: float | None = None
+    #: Requests a minute this process may send the provider (0: no limit).
+    rate_limit: RequestRateLimit = field(default_factory=lambda: RequestRateLimit(0))
 
     @classmethod
     def build(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -167,6 +170,7 @@ class HostedBackend:  # pylint: disable=too-many-instance-attributes
         chat_extra: dict | None = None,
         provider: str = "hosted",
         price_cached_input_per_mtok: float | None = None,
+        max_requests_per_minute: int = 0,
     ) -> "HostedBackend":
         client = httpx.AsyncClient(
             base_url=api_url.rstrip("/"),
@@ -187,6 +191,7 @@ class HostedBackend:  # pylint: disable=too-many-instance-attributes
             chat_extra=dict(chat_extra or {}),
             provider=provider,
             price_cached_input_per_mtok=price_cached_input_per_mtok,
+            rate_limit=RequestRateLimit(max_requests_per_minute),
         )
 
     async def translate(
@@ -356,6 +361,7 @@ class HostedBackend:  # pylint: disable=too-many-instance-attributes
             max_retries=self.max_retries,
             transient_cls=HostedTransientError, error_cls=HostedError,
             refused_cls=HostedRefused, refusals=REFUSALS,
+            throttle=self.rate_limit.acquire,
         )
 
     async def detect_with_cost(self, texts: list[str]) -> tuple[list[str | None], float]:
@@ -415,6 +421,7 @@ class HostedBackend:  # pylint: disable=too-many-instance-attributes
         """One call to the files/batches API. 5xx, 429 and network failures
         are transient; a 403 on creating a batch is the provider refusing
         batches; any other 4xx is an error."""
+        await self.rate_limit.acquire()
         try:
             resp = await self.client.request(method, path, **kwargs)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
