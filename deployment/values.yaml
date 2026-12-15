@@ -13,38 +13,42 @@ mistralChatModel: "mistral-medium-latest"
 # changes → old vectors are no longer comparable to new ones.
 mistralEmbedModel: "mistral-embed-2312"
 
-# Nebius AI Studio — bulk translation. The key is synced from Vault into this
-# secret by a VaultStaticSecret in gitops (infra/linguistics-service.yaml).
-nebiusSecretName: "fontem-linguistics-nebius-credentials"
-nebiusApiUrl: "https://api.studio.nebius.com/v1"
-# Chosen 2026-10-03 over gemma-3-27b-it: 224 prod names and titles judged blind
-# by three models put DeepSeek-V4-Flash first with all three, half the bad
-# translations, at about the same price. It reasons by default and then cuts
-# its answer off, so it is told reasoning_effort "none" (nebiusChatExtra, merged
-# into every request). Prices are what GET /v1/models lists for it; batch is
-# half. Change all of these together.
-#
-# V4.1-Flash-1017 since 2026-12-05: Nebius withdrew V4-Flash-0731, and from at
-# least 2026-12-04 21:54 every detection and translation came back 403 "You do
-# not have access to model". Its successor detected 5 of 5 titles and
-# translated one into 6 languages with the same reasoning_effort, at about
-# twice the price. The cache key names the model, so a title is translated
-# again the next time it is asked for, within the daily cap below.
-nebiusChatModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-nebiusChatExtra: '{"reasoning_effort": "none"}'
-nebiusPriceInputPerMtok: "0.30"
-nebiusPriceOutputPerMtok: "1.20"
-nebiusBatchPriceInputPerMtok: "0.15"
-nebiusBatchPriceOutputPerMtok: "0.60"
-# Separate from Mistral's cap. Per pod: replicas x cap is the real ceiling.
-nebiusSpendCapUsdDaily: "10.0"
-# Translation jobs (POST /translate/jobs): "auto" = a Nebius batch, run here
-# in real time while Nebius refuses batches. Realtime jobs share this many
-# provider calls; Nebius allows gemma-3-27b-it 600 req / 400k tok a minute,
-# and one title is ~1k tokens and ~12 s.
+# The hosted provider — translation, language detection, summaries. Any
+# provider of the OpenAI chat-completions protocol; which one is these values
+# (the environment's own, in gitops linguistics-service/), never code. Empty:
+# no hosted backend. The key is synced from Vault into hostedSecretName by a
+# VaultStaticSecret in gitops (infra/linguistics-service.yaml).
+hostedSecretName: "fontem-linguistics-hosted-credentials"
+hostedSecretKey: "API_KEY"
+hostedProvider: ""
+hostedApiUrl: ""
+# The provider's name for the model. DeepSeek V4(.1) Flash since 2026-10-03:
+# 224 prod names and titles judged blind by three models put it first with all
+# three against gemma-3-27b-it. It reasons by default and then cuts its answer
+# off, so it is told reasoning_effort "none" (merged into every request).
+hostedChatModel: ""
+hostedChatExtra: '{"reasoning_effort": "none"}'
+# Where its translations are cached; empty = "hosted:<model>". Set it to the key
+# an earlier provider of the same model used, to read what it translated.
+hostedCacheKey: ""
+# Dollars per million tokens. What the limits below are counted in, so set
+# them with the provider and the model.
+hostedPriceInputPerMtok: "0.30"
+hostedPriceCachedInputPerMtok: ""
+hostedPriceOutputPerMtok: "1.20"
+hostedBatchPriceInputPerMtok: "0.15"
+hostedBatchPriceOutputPerMtok: "0.60"
+# What the hosted provider may cost, a day and a calendar month (UTC), counted
+# in Postgres across pods and restarts. 0: no monthly limit.
+hostedSpendCapUsdDaily: "10.0"
+hostedSpendCapUsdMonthly: "0"
+# Translation jobs (POST /translate/jobs): "auto" = a provider batch, run here
+# in real time while the provider refuses batches or has no batch API.
+# Realtime jobs share this many provider calls.
 jobMode: "auto"
 jobMaxConcurrency: "32"
 spendCapUsdDaily: "50.0"
+spendCapUsdMonthly: "0"
 breakerFailureThreshold: "0.05"
 breakerWindowS: "60"
 breakerCooldownS: "30"

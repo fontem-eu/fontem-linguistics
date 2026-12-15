@@ -114,32 +114,43 @@ spec:
                 secretKeyRef:
                   name: fontem-linguistics-mistral-credentials
                   key: api-key
-            # Nebius: translation only. `optional` so the service starts and
-            # keeps serving Mistral, NLLB and LaBSE before the secret exists —
-            # without a key the Nebius backend is simply not built, and asking
-            # for it returns a clear "not configured" rather than a crash loop.
-            - name: NEBIUS_API_KEY
+            # The hosted provider (src/infra/config.py HOSTED_*): which one is
+            # these values and nothing else. `optional` so the service starts
+            # and keeps serving Mistral, NLLB and LaBSE without a key: the
+            # hosted backend is then not built, and asking for it returns a
+            # clear "not configured" rather than a crash loop.
+            - name: HOSTED_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.nebiusSecretName | quote }}
-                  key: NEBIUS_API_KEY
+                  name: {{ .Values.hostedSecretName | quote }}
+                  key: {{ .Values.hostedSecretKey | quote }}
                   optional: true
-            - name: NEBIUS_API_URL
-              value: {{ .Values.nebiusApiUrl | quote }}
-            - name: NEBIUS_CHAT_MODEL
-              value: {{ .Values.nebiusChatModel | quote }}
-            - name: NEBIUS_CHAT_EXTRA
-              value: {{ .Values.nebiusChatExtra | quote }}
-            - name: NEBIUS_PRICE_INPUT_PER_MTOK
-              value: {{ .Values.nebiusPriceInputPerMtok | quote }}
-            - name: NEBIUS_PRICE_OUTPUT_PER_MTOK
-              value: {{ .Values.nebiusPriceOutputPerMtok | quote }}
-            - name: NEBIUS_BATCH_PRICE_INPUT_PER_MTOK
-              value: {{ .Values.nebiusBatchPriceInputPerMtok | quote }}
-            - name: NEBIUS_BATCH_PRICE_OUTPUT_PER_MTOK
-              value: {{ .Values.nebiusBatchPriceOutputPerMtok | quote }}
-            - name: NEBIUS_SPEND_CAP_USD_DAILY
-              value: {{ .Values.nebiusSpendCapUsdDaily | quote }}
+            - name: HOSTED_PROVIDER
+              value: {{ .Values.hostedProvider | quote }}
+            - name: HOSTED_API_URL
+              value: {{ .Values.hostedApiUrl | quote }}
+            - name: HOSTED_CHAT_MODEL
+              value: {{ .Values.hostedChatModel | quote }}
+            - name: HOSTED_CHAT_EXTRA
+              value: {{ .Values.hostedChatExtra | quote }}
+            - name: HOSTED_CACHE_KEY
+              value: {{ .Values.hostedCacheKey | quote }}
+            - name: HOSTED_PRICE_INPUT_PER_MTOK
+              value: {{ .Values.hostedPriceInputPerMtok | quote }}
+            {{- with .Values.hostedPriceCachedInputPerMtok }}
+            - name: HOSTED_PRICE_CACHED_INPUT_PER_MTOK
+              value: {{ . | quote }}
+            {{- end }}
+            - name: HOSTED_PRICE_OUTPUT_PER_MTOK
+              value: {{ .Values.hostedPriceOutputPerMtok | quote }}
+            - name: HOSTED_BATCH_PRICE_INPUT_PER_MTOK
+              value: {{ .Values.hostedBatchPriceInputPerMtok | quote }}
+            - name: HOSTED_BATCH_PRICE_OUTPUT_PER_MTOK
+              value: {{ .Values.hostedBatchPriceOutputPerMtok | quote }}
+            - name: HOSTED_SPEND_CAP_USD_DAILY
+              value: {{ .Values.hostedSpendCapUsdDaily | quote }}
+            - name: HOSTED_SPEND_CAP_USD_MONTHLY
+              value: {{ .Values.hostedSpendCapUsdMonthly | quote }}
             - name: JOB_MODE
               value: {{ .Values.jobMode | quote }}
             - name: JOB_MAX_CONCURRENCY
@@ -163,6 +174,8 @@ spec:
               value: {{ .Values.mistralEmbedModel | quote }}
             - name: SPEND_CAP_USD_DAILY
               value: {{ .Values.spendCapUsdDaily | quote }}
+            - name: SPEND_CAP_USD_MONTHLY
+              value: {{ .Values.spendCapUsdMonthly | quote }}
             - name: BREAKER_FAILURE_THRESHOLD
               value: {{ .Values.breakerFailureThreshold | quote }}
             - name: BREAKER_WINDOW_S
