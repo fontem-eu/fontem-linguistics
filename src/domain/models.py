@@ -6,9 +6,19 @@ from enum import Enum
 
 
 class TranslationBackend(str, Enum):
+    """Who translates. ``hosted`` is whichever OpenAI-compatible provider the
+    deployment configures (HOSTED_API_URL); which one it is, is configuration."""
     MISTRAL = "mistral"
-    NEBIUS = "nebius"
+    HOSTED = "hosted"
     NLLB_LOCAL = "nllb-local"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "TranslationBackend | None":
+        # "nebius" named the hosted backend when Nebius was the only provider.
+        # Callers that still send it get the hosted backend, whoever serves it.
+        if isinstance(value, str) and value.strip().lower() == "nebius":
+            return cls.HOSTED
+        return None
 
 
 class EmbeddingBackend(str, Enum):

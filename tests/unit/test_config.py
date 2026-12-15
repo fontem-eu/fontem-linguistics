@@ -41,14 +41,37 @@ def test_local_quantize_int8_overridable(monkeypatch):
 
 
 
-def test_the_nebius_model_comes_with_its_extra_parameters(monkeypatch):
+def test_the_hosted_provider_is_configuration(monkeypatch):
+    """Which provider, which model: nothing of either is in the code."""
     from src.infra.config import Settings  # pylint: disable=import-outside-toplevel
-    for name in ("NEBIUS_CHAT_MODEL", "NEBIUS_CHAT_EXTRA"):
+    for name in ("HOSTED_CHAT_MODEL", "HOSTED_CHAT_EXTRA", "HOSTED_API_URL", "HOSTED_PROVIDER",
+                 "NEBIUS_CHAT_MODEL", "NEBIUS_CHAT_EXTRA", "NEBIUS_API_URL"):
         monkeypatch.delenv(name, raising=False)
     s = Settings(_env_file=None, database_url="postgresql://x")
-    assert s.nebius_chat_model == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-    assert s.nebius_chat_extra == {"reasoning_effort": "none"}
-    monkeypatch.setenv("NEBIUS_CHAT_MODEL", "google/gemma-3-27b-it")
-    monkeypatch.setenv("NEBIUS_CHAT_EXTRA", "{}")
+    assert s.hosted_chat_model == "" and s.hosted_api_url == "" and s.hosted_provider == "hosted"
+    assert s.hosted_chat_extra == {"reasoning_effort": "none"}
+    monkeypatch.setenv("HOSTED_PROVIDER", "verda")
+    monkeypatch.setenv("HOSTED_API_URL", "https://inference.verda.com/v1")
+    monkeypatch.setenv("HOSTED_CHAT_MODEL", "deepseek-4-1-flash-1017")
+    monkeypatch.setenv("HOSTED_CHAT_EXTRA", "{}")
+    monkeypatch.setenv("HOSTED_SPEND_CAP_USD_MONTHLY", "30")
     s = Settings(_env_file=None, database_url="postgresql://x")
-    assert s.nebius_chat_model == "google/gemma-3-27b-it" and s.nebius_chat_extra == {}
+    assert (s.hosted_provider, s.hosted_api_url, s.hosted_chat_model, s.hosted_chat_extra,
+            s.hosted_spend_cap_usd_monthly) == (
+        "verda", "https://inference.verda.com/v1", "deepseek-4-1-flash-1017", {}, 30.0)
+
+
+def test_the_old_nebius_names_still_configure_it(monkeypatch):
+    """A deployment rendered before the rename keeps working with the new image."""
+    from src.infra.config import Settings  # pylint: disable=import-outside-toplevel
+    for name in ("HOSTED_CHAT_MODEL", "HOSTED_API_KEY", "HOSTED_SPEND_CAP_USD_DAILY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NEBIUS_CHAT_MODEL", "google/gemma-3-27b-it")
+    monkeypatch.setenv("NEBIUS_API_KEY", "k")
+    monkeypatch.setenv("NEBIUS_SPEND_CAP_USD_DAILY", "7")
+    s = Settings(_env_file=None, database_url="postgresql://x")
+    assert (s.hosted_chat_model, s.hosted_api_key, s.hosted_spend_cap_usd_daily) == (
+        "google/gemma-3-27b-it", "k", 7.0)
+    monkeypatch.setenv("HOSTED_CHAT_MODEL", "deepseek-4-1-flash-1017")
+    assert Settings(_env_file=None, database_url="postgresql://x").hosted_chat_model == (
+        "deepseek-4-1-flash-1017")

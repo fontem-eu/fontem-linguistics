@@ -11,7 +11,7 @@ from src.domain.models import (
     SpendCapExceeded,
     TranslationBackend,
 )
-from src.backends.nebius import NebiusTransientError
+from src.backends.hosted import HostedTransientError
 from src.infra.circuit_breaker import CircuitBreaker
 from src.infra.spend_cap import SpendCap
 from src.services.translation import TranslationService, UNDETERMINED_CACHE_KEY, cache_source
@@ -230,13 +230,14 @@ async def test_nllb_path_happy():
 
 
 @dataclass
-class FakeNebius:
+class FakeHosted:
     """Reports a cost that differs from the estimate, like the real one."""
 
     cost_usd: float = 0.00035
     raises: Exception | None = None
     call_count: int = 0
     chat_model: str = "google/gemma-3-27b-it"
+    provider: str = "hosted"
 
     def estimate_chat_usd(self, text_chars, n_targets):
         return 0.0001
@@ -263,80 +264,80 @@ class FakeNebius:
         return ["pl" for _ in texts], self.cost_usd
 
 
-def _mk_nebius(nebius, cap_usd: float = 10.0, cache=None) -> TranslationService:
+def _mk_hosted(hosted, cap_usd: float = 10.0, cache=None) -> TranslationService:
     return TranslationService(
         cache=cache or FakeCache(),
         mistral=None,
         nllb=None,
         mistral_breaker=CircuitBreaker(),
         mistral_spend_cap=SpendCap(daily_cap_usd=10.0),
-        nebius=nebius,
-        nebius_breaker=CircuitBreaker(),
-        nebius_spend_cap=SpendCap(daily_cap_usd=cap_usd),
+        hosted=hosted,
+        hosted_breaker=CircuitBreaker(),
+        hosted_spend_cap=SpendCap(daily_cap_usd=cap_usd),
     )
 
 
-async def test_nebius_backend_is_routed_to_and_cached():
-    nebius = FakeNebius()
-    svc = _mk_nebius(nebius)
-    result = await svc.translate("Roboty", "pl", ["mt", "ga"], TranslationBackend.NEBIUS)
+async def test_hosted_backend_is_routed_to_and_cached():
+    hosted = FakeHosted()
+    svc = _mk_hosted(hosted)
+    result = await svc.translate("Roboty", "pl", ["mt", "ga"], TranslationBackend.HOSTED)
     assert result.translations == {"mt": "mt:Roboty", "ga": "ga:Roboty"}
-    assert nebius.call_count == 1
+    assert hosted.call_count == 1
     # Cached under its own backend key: a Nebius translation must not be
     # served as a Mistral one, or vice versa.
-    again = await svc.translate("Roboty", "pl", ["mt", "ga"], TranslationBackend.NEBIUS)
-    assert nebius.call_count == 1 and not again.cached_targets ^ {"mt", "ga"}
+    again = await svc.translate("Roboty", "pl", ["mt", "ga"], TranslationBackend.HOSTED)
+    assert hosted.call_count == 1 and not again.cached_targets ^ {"mt", "ga"}
 
 
 async def test_the_cap_settles_on_the_real_cost_not_the_estimate():
     """The estimate under-reserves — measured 0.00035 actual against a
     0.0001 guess. Without finalize a budget drifts by that ratio and a
     "EUR 5 run" is not one."""
-    nebius = FakeNebius(cost_usd=0.00035)
-    svc = _mk_nebius(nebius)
-    await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.NEBIUS)
-    assert svc.nebius_spend_cap.spent_usd == pytest.approx(0.00035)
+    hosted = FakeHosted(cost_usd=0.00035)
+    svc = _mk_hosted(hosted)
+    await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.HOSTED)
+    assert svc.hosted_spend_cap.spent_usd == pytest.approx(0.00035)
 
 
 async def test_a_full_cap_refuses_before_spending_more():
-    nebius = FakeNebius(cost_usd=0.5)
-    svc = _mk_nebius(nebius, cap_usd=0.4)
-    await svc.translate("a", "pl", ["mt"], TranslationBackend.NEBIUS)
+    hosted = FakeHosted(cost_usd=0.5)
+    svc = _mk_hosted(hosted, cap_usd=0.4)
+    await svc.translate("a", "pl", ["mt"], TranslationBackend.HOSTED)
     with pytest.raises(SpendCapExceeded):
-        await svc.translate("b", "pl", ["mt"], TranslationBackend.NEBIUS)
-    assert nebius.call_count == 1
+        await svc.translate("b", "pl", ["mt"], TranslationBackend.HOSTED)
+    assert hosted.call_count == 1
 
 
 async def test_a_failed_call_releases_its_reservation():
-    nebius = FakeNebius(raises=NebiusTransientError("503"))
-    svc = _mk_nebius(nebius)
-    with pytest.raises(NebiusTransientError):
-        await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.NEBIUS)
-    assert svc.nebius_spend_cap.spent_usd == 0.0
+    hosted = FakeHosted(raises=HostedTransientError("503"))
+    svc = _mk_hosted(hosted)
+    with pytest.raises(HostedTransientError):
+        await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.HOSTED)
+    assert svc.hosted_spend_cap.spent_usd == 0.0
 
 
-async def test_nebius_unconfigured_is_a_clear_refusal():
-    svc = _mk_nebius(None)
-    with pytest.raises(BackendUnavailable, match="nebius"):
-        await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.NEBIUS)
+async def test_hosted_unconfigured_is_a_clear_refusal():
+    svc = _mk_hosted(None)
+    with pytest.raises(BackendUnavailable, match="hosted"):
+        await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.HOSTED)
 
 
 async def test_the_result_reports_what_the_call_cost():
     """A caller working to a budget accumulates this rather than estimating
     from its own token arithmetic — which is what makes a "EUR 5 run" a
     measurement instead of a hope."""
-    svc = _mk_nebius(FakeNebius(cost_usd=0.00035))
-    result = await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.NEBIUS)
+    svc = _mk_hosted(FakeHosted(cost_usd=0.00035))
+    result = await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.HOSTED)
     assert result.cost_usd == pytest.approx(0.00035)
 
 
 async def test_a_cache_hit_costs_nothing():
     cache = FakeCache()
     cache.translations[("Roboty", "pl", "mt", "nebius")] = "Xogħol"
-    nebius = FakeNebius()
-    svc = _mk_nebius(nebius, cache=cache)
-    result = await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.NEBIUS)
-    assert result.cost_usd == 0.0 and nebius.call_count == 0
+    hosted = FakeHosted()
+    svc = _mk_hosted(hosted, cache=cache)
+    result = await svc.translate("Roboty", "pl", ["mt"], TranslationBackend.HOSTED)
+    assert result.cost_usd == 0.0 and hosted.call_count == 0
 
 
 async def test_the_local_backend_is_free():
@@ -358,12 +359,12 @@ async def test_copies_cached_by_the_old_undetermined_prompt_are_never_served():
     cache = FakeCache()
     title = "Interinstitutional fwc for agency staff"
     await cache.put_translations(title, "und", "nebius", {"de": title, "pt": title})
-    nebius = FakeNebius()
-    svc = _mk_nebius(nebius, cache=cache)
+    hosted = FakeHosted()
+    svc = _mk_hosted(hosted, cache=cache)
 
-    result = await svc.translate(title, "und", ["de", "pt"], TranslationBackend.NEBIUS)
+    result = await svc.translate(title, "und", ["de", "pt"], TranslationBackend.HOSTED)
 
-    assert nebius.call_count == 1
+    assert hosted.call_count == 1
     assert result.translations == {"de": f"de:{title}", "pt": f"pt:{title}"}
     assert (title, UNDETERMINED_CACHE_KEY, "de", "nebius") in cache.translations
 
@@ -373,12 +374,12 @@ async def test_a_known_source_keeps_its_cache_key():
     cached stay cached, and are not paid for again."""
     cache = FakeCache()
     await cache.put_translations("Roboty", "pl", "nebius", {"de": "Bauarbeiten"})
-    nebius = FakeNebius()
-    svc = _mk_nebius(nebius, cache=cache)
+    hosted = FakeHosted()
+    svc = _mk_hosted(hosted, cache=cache)
 
-    result = await svc.translate("Roboty", "pl", ["de"], TranslationBackend.NEBIUS)
+    result = await svc.translate("Roboty", "pl", ["de"], TranslationBackend.HOSTED)
 
-    assert nebius.call_count == 0 and result.translations == {"de": "Bauarbeiten"}
+    assert hosted.call_count == 0 and result.translations == {"de": "Bauarbeiten"}
     assert cache_source("pl") == "pl"
 
 
@@ -386,49 +387,65 @@ async def test_a_known_source_keeps_its_cache_key():
 
 
 async def test_detection_says_which_model_answered_and_what_it_cost():
-    svc = _mk_nebius(FakeNebius(cost_usd=0.0002))
-    result = await svc.detect(["Roboty", "Dostawa"], TranslationBackend.NEBIUS)
+    svc = _mk_hosted(FakeHosted(cost_usd=0.0002))
+    result = await svc.detect(["Roboty", "Dostawa"], TranslationBackend.HOSTED)
     assert result.langs == ["pl", "pl"]
-    assert result.model == "nebius:google/gemma-3-27b-it"
+    assert result.model == "hosted:google/gemma-3-27b-it"
     assert result.cost_usd == pytest.approx(0.0002)
-    assert svc.nebius_spend_cap.spent_usd == pytest.approx(0.0002)
+    assert svc.hosted_spend_cap.spent_usd == pytest.approx(0.0002)
 
 
 async def test_detection_spends_from_the_same_daily_cap():
-    nebius = FakeNebius(cost_usd=0.5)
-    svc = _mk_nebius(nebius, cap_usd=0.4)
-    await svc.detect(["a"], TranslationBackend.NEBIUS)
+    hosted = FakeHosted(cost_usd=0.5)
+    svc = _mk_hosted(hosted, cap_usd=0.4)
+    await svc.detect(["a"], TranslationBackend.HOSTED)
     with pytest.raises(SpendCapExceeded):
-        await svc.detect(["b"], TranslationBackend.NEBIUS)
-    assert nebius.call_count == 1
+        await svc.detect(["b"], TranslationBackend.HOSTED)
+    assert hosted.call_count == 1
 
 
 async def test_a_failed_detection_releases_its_reservation():
-    svc = _mk_nebius(FakeNebius(raises=NebiusTransientError("503")))
-    with pytest.raises(NebiusTransientError):
-        await svc.detect(["Roboty"], TranslationBackend.NEBIUS)
-    assert svc.nebius_spend_cap.spent_usd == 0.0
+    svc = _mk_hosted(FakeHosted(raises=HostedTransientError("503")))
+    with pytest.raises(HostedTransientError):
+        await svc.detect(["Roboty"], TranslationBackend.HOSTED)
+    assert svc.hosted_spend_cap.spent_usd == 0.0
 
 
-async def test_detection_is_nebius_only_and_needs_it_configured():
-    with pytest.raises(ValueError, match="nebius"):
-        await _mk_nebius(FakeNebius()).detect(["Roboty"], TranslationBackend.MISTRAL)
-    with pytest.raises(BackendUnavailable, match="nebius"):
-        await _mk_nebius(None).detect(["Roboty"], TranslationBackend.NEBIUS)
+async def test_detection_is_hosted_only_and_needs_it_configured():
+    with pytest.raises(ValueError, match="hosted"):
+        await _mk_hosted(FakeHosted()).detect(["Roboty"], TranslationBackend.MISTRAL)
+    with pytest.raises(BackendUnavailable, match="hosted"):
+        await _mk_hosted(None).detect(["Roboty"], TranslationBackend.HOSTED)
     with pytest.raises(ValueError, match="non-empty"):
-        await _mk_nebius(FakeNebius()).detect(["Roboty", " "], TranslationBackend.NEBIUS)
+        await _mk_hosted(FakeHosted()).detect(["Roboty", " "], TranslationBackend.HOSTED)
 
 
 
 async def test_the_cache_key_names_the_model_except_the_legacy_one():
-    nebius = FakeNebius()
-    svc = _mk_nebius(nebius)
-    nebius.chat_model = "google/gemma-3-27b-it"
-    assert svc.cache_backend(TranslationBackend.NEBIUS) == "nebius"
-    nebius.chat_model = "deepseek-ai/DeepSeek-V4-Flash-0731"
-    assert (svc.cache_backend(TranslationBackend.NEBIUS)
-            == "nebius:deepseek-ai/DeepSeek-V4-Flash-0731")
+    hosted = FakeHosted()
+    svc = _mk_hosted(hosted)
+    hosted.chat_model = "google/gemma-3-27b-it"
+    assert svc.cache_backend(TranslationBackend.HOSTED) == "nebius"
+    hosted.chat_model = "deepseek-ai/DeepSeek-V4-Flash-0731"
+    assert (svc.cache_backend(TranslationBackend.HOSTED)
+            == "hosted:deepseek-ai/DeepSeek-V4-Flash-0731")
     assert svc.cache_backend(TranslationBackend.MISTRAL) == "mistral"
+
+
+async def test_a_new_provider_of_the_same_model_can_read_what_the_old_one_cached():
+    """HOSTED_CACHE_KEY: Verda serves the DeepSeek model Nebius did, so what
+    Nebius translated is found under the key it was written with."""
+    hosted = FakeHosted()
+    hosted.chat_model = "deepseek-4-1-flash-1017"
+    svc = _mk_hosted(hosted)
+    svc.hosted_cache_key = "nebius:deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    assert (svc.cache_backend(TranslationBackend.HOSTED)
+            == "nebius:deepseek-ai/DeepSeek-V4.1-Flash-1017")
+
+
+async def test_nebius_still_names_the_hosted_backend():
+    assert TranslationBackend("nebius") is TranslationBackend.HOSTED
+    assert TranslationBackend("hosted") is TranslationBackend.HOSTED
 
 
 async def test_another_models_cached_translation_is_not_served():
@@ -436,11 +453,11 @@ async def test_another_models_cached_translation_is_not_served():
     again by the new model, and cached under its key."""
     cache = FakeCache()
     await cache.put_translations("Roboty", "pl", "nebius", {"de": "gemma: Arbeiten"})
-    nebius = FakeNebius()
-    nebius.chat_model = "deepseek-ai/DeepSeek-V4-Flash-0731"
-    svc = _mk_nebius(nebius, cache=cache)
+    hosted = FakeHosted()
+    hosted.chat_model = "deepseek-ai/DeepSeek-V4-Flash-0731"
+    svc = _mk_hosted(hosted, cache=cache)
 
-    result = await svc.translate("Roboty", "pl", ["de"], TranslationBackend.NEBIUS)
+    result = await svc.translate("Roboty", "pl", ["de"], TranslationBackend.HOSTED)
 
-    assert nebius.call_count == 1 and result.translations["de"] != "gemma: Arbeiten"
-    assert ("Roboty", "pl", "de", "nebius:deepseek-ai/DeepSeek-V4-Flash-0731") in cache.translations
+    assert hosted.call_count == 1 and result.translations["de"] != "gemma: Arbeiten"
+    assert ("Roboty", "pl", "de", "hosted:deepseek-ai/DeepSeek-V4-Flash-0731") in cache.translations

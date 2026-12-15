@@ -1,6 +1,6 @@
 """Shared pieces of an OpenAI-compatible chat backend.
 
-Mistral and Nebius speak the same wire protocol — `/chat/completions`, a JSON
+Mistral and the hosted provider speak the same wire protocol — `/chat/completions`, a JSON
 response format, a `usage` block priced per million tokens — so the prompt,
 the retry policy and the response validation live here once rather than being
 copied per provider. What differs is the base URL, the model name and the
@@ -117,7 +117,7 @@ def cut_short(text: str, translations: dict[str, str]) -> list[str]:
     and the cut text would be stored as the translation: 46 of 518 lobbying
     goals with line breaks, 2026-10-09. A line cut at a quote, asked again
     as tagged lines, comes back whole; a text of several lines is sent a
-    line at a time besides (NebiusBackend._by_line). Whitespace is not
+    line at a time besides (HostedBackend._by_line). Whitespace is not
     counted, so a text's blank lines do not make a translation that drops
     them look short.
     """
@@ -344,11 +344,14 @@ async def post_with_retries(  # pylint: disable=too-many-arguments,too-many-posi
     max_retries: int,
     transient_cls: type[Exception],
     error_cls: type[Exception],
+    refused_cls: type[Exception] | None = None,
+    refusals: frozenset[int] = frozenset(),
 ) -> dict:
     """POST with jittered backoff on 5xx/429/network; 4xx raises immediately.
 
-    A 4xx that is not 429 is the caller's fault — a bad model name, a revoked
-    key — and retrying it only burns the deadline.
+    A 4xx that is not 429 is not worth retrying — a bad model name, a revoked
+    key — it only burns the deadline. A status in ``refusals`` raises
+    ``refused_cls``: the provider refusing the account, not the request.
     """
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
@@ -359,6 +362,8 @@ async def post_with_retries(  # pylint: disable=too-many-arguments,too-many-posi
         else:
             if resp.status_code >= 500 or resp.status_code == 429:
                 last_exc = transient_cls(f"status={resp.status_code} body={resp.text[:200]}")
+            elif resp.status_code in refusals and refused_cls is not None:
+                raise refused_cls(f"status={resp.status_code} body={resp.text[:200]}")
             elif resp.status_code >= 400:
                 raise error_cls(f"status={resp.status_code} body={resp.text[:200]}")
             else:
@@ -368,13 +373,22 @@ async def post_with_retries(  # pylint: disable=too-many-arguments,too-many-posi
     raise last_exc if last_exc else error_cls("request failed with no exception recorded")
 
 
-def price_usd(usage: dict, price_input_per_mtok: float, price_output_per_mtok: float) -> float:
+def price_usd(usage: dict, price_input_per_mtok: float, price_output_per_mtok: float,
+              price_cached_input_per_mtok: float | None = None) -> float:
     """What the provider's own usage block says the call cost.
 
     Priced from reported tokens rather than an estimate, so a wrong guess
-    about prompt size cannot quietly overshoot a budget.
+    about prompt size cannot quietly overshoot a budget. Input the provider
+    reports as served from its cache is priced at the cached rate where one
+    is configured. Reasoning tokens reported beside the completion (Verda's
+    ``reasoning_tokens``) are billed as output.
     """
-    tokens_in = usage.get("prompt_tokens", 0)
-    tokens_out = usage.get("completion_tokens", 0)
-    return (tokens_in * price_input_per_mtok
+    tokens_in = usage.get("prompt_tokens") or 0
+    tokens_out = (usage.get("completion_tokens") or 0) + (usage.get("reasoning_tokens") or 0)
+    cached = 0
+    if price_cached_input_per_mtok is not None:
+        cached = min(tokens_in, ((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                                 or 0))
+    return ((tokens_in - cached) * price_input_per_mtok
+            + cached * (price_cached_input_per_mtok or 0.0)
             + tokens_out * price_output_per_mtok) / 1_000_000

@@ -4,12 +4,13 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore",
+                                      populate_by_name=True)
 
     # Database — no default: DATABASE_URL must be provided explicitly in all
     # environments so no credential can leak via a dev fallback.
@@ -27,49 +28,88 @@ class Settings(BaseSettings):
     mistral_timeout_s: float = Field(default=30.0)
     mistral_max_retries: int = Field(default=3)
 
-    # Nebius AI Studio backend — OpenAI-compatible, translation only.
+    # The hosted backend: any provider that speaks the OpenAI chat-completions
+    # protocol, chosen entirely here (translation, detection, summaries).
+    # Changing provider is a change of these settings, never of code. Each
+    # also reads its old NEBIUS_* name, from when Nebius was the only one.
     # Embeddings deliberately stay on LaBSE: a second embedding provider
     # would produce vectors in a space the consolidator may not compare.
-    nebius_api_url: str = Field(default="https://api.studio.nebius.com/v1")
-    nebius_api_key: str | None = Field(default=None)
-    nebius_chat_model: str = Field(
-        default="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    hosted_provider: str = Field(
+        default="hosted", validation_alias=AliasChoices("HOSTED_PROVIDER", "hosted_provider"),
+        description="The provider's name, for logs, metrics, errors and detection provenance.")
+    hosted_api_url: str = Field(
+        default="", validation_alias=AliasChoices("HOSTED_API_URL", "NEBIUS_API_URL",
+                                                  "hosted_api_url"))
+    hosted_api_key: str | None = Field(
+        default=None, validation_alias=AliasChoices("HOSTED_API_KEY", "NEBIUS_API_KEY",
+                                                    "hosted_api_key"))
+    hosted_chat_model: str = Field(
+        default="", validation_alias=AliasChoices("HOSTED_CHAT_MODEL", "NEBIUS_CHAT_MODEL",
+                                                  "hosted_chat_model"),
         description=(
-            "DeepSeek-V4-Flash was chosen 2026-10-03 over gemma-3-27b-it on 224 prod "
-            "names and titles, judged blind by three models: first with all three "
-            "(89 vs 80 with the neutral judge), half the bad translations, complete "
-            "JSON every time, language detection at least as good; about the same "
-            "price. V4.1-Flash-1017 since 2026-12-05, when Nebius withdrew "
-            "V4-Flash-0731 and answered every request for it with 403."
+            "The provider's name for the model. DeepSeek-V4-Flash was chosen "
+            "2026-10-03 over gemma-3-27b-it on 224 prod names and titles, judged "
+            "blind by three models: first with all three (89 vs 80 with the "
+            "neutral judge), half the bad translations, complete JSON every time, "
+            "language detection at least as good. V4.1-Flash-1017 since 2026-12-05."
         ),
     )
+    # The key translations are cached under: "hosted:<model>" unless set. Set it
+    # to the key an earlier provider of the same model used, and what that
+    # provider translated is still found rather than paid for again.
+    hosted_cache_key: str = Field(
+        default="", validation_alias=AliasChoices("HOSTED_CACHE_KEY", "hosted_cache_key"))
     # Request parameters the model needs beyond the prompt, merged into every
     # chat request (translation, detection, batch lines). DeepSeek-V4-Flash
     # reasons by default: it spent its whole token budget thinking and cut
     # the translation off, unless told reasoning_effort "none".
-    nebius_chat_extra: dict = Field(default_factory=lambda: {"reasoning_effort": "none"})
-    nebius_timeout_s: float = Field(default=120.0)
-    nebius_max_retries: int = Field(default=3)
+    hosted_chat_extra: dict = Field(
+        default_factory=lambda: {"reasoning_effort": "none"},
+        validation_alias=AliasChoices("HOSTED_CHAT_EXTRA", "NEBIUS_CHAT_EXTRA",
+                                      "hosted_chat_extra"))
+    hosted_timeout_s: float = Field(
+        default=120.0, validation_alias=AliasChoices("HOSTED_TIMEOUT_S", "NEBIUS_TIMEOUT_S",
+                                                     "hosted_timeout_s"))
+    hosted_max_retries: int = Field(
+        default=3, validation_alias=AliasChoices("HOSTED_MAX_RETRIES", "NEBIUS_MAX_RETRIES",
+                                                 "hosted_max_retries"))
 
-    # What Nebius lists for the model under GET /v1/models?verbose=true
-    # (2026-12-05: DeepSeek-V4.1-Flash-1017 $0.30 / $1.20 per million tokens;
-    # V4-Flash-0731 was $0.14 / $0.28, gemma-3-27b-it $0.10 / $0.30). Spend is
+    # What the provider charges, in dollars per million tokens. Spend is
     # charged from the usage block the provider returns, so a wrong price here
-    # skews the accounting but cannot silently uncap it. Change them with the
-    # model.
-    nebius_price_input_per_mtok: float = Field(default=0.30)
-    nebius_price_output_per_mtok: float = Field(default=1.20)
-    # Batch inference is billed at half the base price, rounded up to the
-    # cent (Nebius batch-inference documentation).
-    nebius_batch_price_input_per_mtok: float = Field(default=0.15)
-    nebius_batch_price_output_per_mtok: float = Field(default=0.60)
-    nebius_spend_cap_usd_daily: float = Field(
-        default=10.0,
-        description=(
-            "Nebius's own daily ceiling, separate from Mistral's. Per pod: "
-            "N replicas x cap is the real ceiling, so size it accordingly."
-        ),
-    )
+    # skews the accounting, and with it the caps below. Change them with the
+    # model or the provider. The defaults are DeepSeek-V4.1-Flash's list price
+    # (Nebius, and Verda before its discount, 2026-12-15).
+    hosted_price_input_per_mtok: float = Field(
+        default=0.30, validation_alias=AliasChoices(
+            "HOSTED_PRICE_INPUT_PER_MTOK", "NEBIUS_PRICE_INPUT_PER_MTOK",
+            "hosted_price_input_per_mtok"))
+    # Input the provider serves from its prompt cache. None: priced as input.
+    hosted_price_cached_input_per_mtok: float | None = Field(
+        default=None, validation_alias=AliasChoices(
+            "HOSTED_PRICE_CACHED_INPUT_PER_MTOK", "hosted_price_cached_input_per_mtok"))
+    hosted_price_output_per_mtok: float = Field(
+        default=1.20, validation_alias=AliasChoices(
+            "HOSTED_PRICE_OUTPUT_PER_MTOK", "NEBIUS_PRICE_OUTPUT_PER_MTOK",
+            "hosted_price_output_per_mtok"))
+    # Batch inference, where the provider has it (Nebius: half price).
+    hosted_batch_price_input_per_mtok: float = Field(
+        default=0.15, validation_alias=AliasChoices(
+            "HOSTED_BATCH_PRICE_INPUT_PER_MTOK", "NEBIUS_BATCH_PRICE_INPUT_PER_MTOK",
+            "hosted_batch_price_input_per_mtok"))
+    hosted_batch_price_output_per_mtok: float = Field(
+        default=0.60, validation_alias=AliasChoices(
+            "HOSTED_BATCH_PRICE_OUTPUT_PER_MTOK", "NEBIUS_BATCH_PRICE_OUTPUT_PER_MTOK",
+            "hosted_batch_price_output_per_mtok"))
+    # What the hosted provider may cost, a day and a calendar month (UTC),
+    # counted in Postgres across every pod and every restart
+    # (src/infra/spend_cap.py). 0: no monthly limit.
+    hosted_spend_cap_usd_daily: float = Field(
+        default=10.0, validation_alias=AliasChoices(
+            "HOSTED_SPEND_CAP_USD_DAILY", "NEBIUS_SPEND_CAP_USD_DAILY",
+            "hosted_spend_cap_usd_daily"))
+    hosted_spend_cap_usd_monthly: float = Field(
+        default=0.0, ge=0, validation_alias=AliasChoices(
+            "HOSTED_SPEND_CAP_USD_MONTHLY", "hosted_spend_cap_usd_monthly"))
 
     # One /translate/batch request may carry 256 items. Firing all of them at
     # a hosted provider at once invites 429s and turns a batch into a retry
@@ -77,13 +117,13 @@ class Settings(BaseSettings):
     batch_max_concurrency: int = Field(default=8, ge=1, le=64)
 
     # Translation jobs (POST /translate/jobs): a caller hands over a whole
-    # set of texts and polls for the result. "provider" runs it as a Nebius
+    # set of texts and polls for the result. "provider" runs it as a provider
     # batch (half price, hours not seconds); "realtime" runs it here through
     # the ordinary translate path; "auto" tries the provider first and runs
     # it here when the provider will not take a batch.
     job_mode: Literal["auto", "provider", "realtime"] = Field(default="auto")
     # Realtime jobs share one window of provider calls across every job in
-    # the pod. Nebius allows gemma-3-27b-it 600 requests and 400k tokens a
+    # the pod. Nebius allowed gemma-3-27b-it 600 requests and 400k tokens a
     # minute; one title is ~1k tokens and ~12 s, so 32 in flight is ~160
     # titles a minute, well inside both.
     job_max_concurrency: int = Field(default=32, ge=1, le=128)
@@ -104,6 +144,8 @@ class Settings(BaseSettings):
     breaker_cooldown_s: int = Field(default=30)
     breaker_min_requests: int = Field(default=20)
     spend_cap_usd_daily: float = Field(default=50.0)
+    # Mistral's month, as the hosted one's. 0: no monthly limit.
+    spend_cap_usd_monthly: float = Field(default=0.0, ge=0)
 
     # Token cost for spend tracking (USD per 1M tokens; approximate mistral-small pricing).
     # mistral-medium-latest pricing (Apr 2026): $0.40 / $2.00 per MTok.

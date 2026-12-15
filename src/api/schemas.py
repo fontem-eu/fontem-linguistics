@@ -56,7 +56,7 @@ class SummarizeRequest(BaseModel):
     max_chars: int = Field(default=280, ge=80, le=1000)
     #: What the summary should say, e.g. "what the organisation lobbies for".
     about: str | None = Field(default=None, max_length=120)
-    backend: TranslationBackend = TranslationBackend.NEBIUS
+    backend: TranslationBackend = TranslationBackend.HOSTED
 
 
 class SummarizeResponse(BaseModel):
@@ -72,7 +72,7 @@ class SummarizeResponse(BaseModel):
 
 class DetectRequest(BaseModel):
     texts: list[str] = Field(min_length=1, max_length=256)
-    backend: TranslationBackend = TranslationBackend.NEBIUS
+    backend: TranslationBackend = TranslationBackend.HOSTED
 
 
 class DetectedLanguage(BaseModel):
@@ -163,7 +163,7 @@ class JobItemModel(BaseModel):
 
 class JobSubmitRequest(BaseModel):
     items: list[JobItemModel] = Field(min_length=1, max_length=5000)
-    backend: TranslationBackend = TranslationBackend.NEBIUS
+    backend: TranslationBackend = TranslationBackend.HOSTED
     #: None takes the service's configured mode (JOB_MODE).
     mode: Literal["auto", "provider", "realtime"] | None = None
 
@@ -181,7 +181,7 @@ class JobItemResultModel(BaseModel):
 
 class JobResponse(BaseModel):
     job_id: str
-    #: "provider" (a Nebius batch) or "realtime" (translated by this service).
+    #: "provider" (a provider batch) or "realtime" (translated by this service).
     mode: str
     #: queued, running, completed, or failed (the whole job: provider lost it).
     status: str
