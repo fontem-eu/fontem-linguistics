@@ -35,7 +35,7 @@ from src.api.schemas import (
 from src.domain.catalog import CATALOG
 from src.domain.languages import EU_OFFICIAL_LANGS, LANG_DISPLAY_NAMES
 from src.backends.mistral import MistralError, MistralTransientError
-from src.backends.nebius import NebiusBatchRefused, NebiusError, NebiusTransientError
+from src.backends.hosted import HostedBatchRefused, HostedError, HostedTransientError
 from src.cache.jobs import JobItem, JobRecord
 from src.services.jobs import JobRefused, TranslationJobs
 from src.domain.models import (
@@ -53,8 +53,8 @@ _BATCH_ITEM_FAILURES = (
     SpendCapExceeded,
     MistralError,
     MistralTransientError,
-    NebiusError,
-    NebiusTransientError,
+    HostedError,
+    HostedTransientError,
 )
 
 router = APIRouter()
@@ -100,10 +100,11 @@ async def translate(req: TranslateRequest, request: Request) -> TranslateRespons
         raise HTTPException(status_code=502, detail=f"mistral transient failure: {exc}") from exc
     except MistralError as exc:
         raise HTTPException(status_code=502, detail=f"mistral error: {exc}") from exc
-    except NebiusTransientError as exc:
-        raise HTTPException(status_code=502, detail=f"nebius transient failure: {exc}") from exc
-    except NebiusError as exc:
-        raise HTTPException(status_code=502, detail=f"nebius error: {exc}") from exc
+    except HostedTransientError as exc:
+        raise HTTPException(status_code=502,
+                            detail=f"hosted provider transient failure: {exc}") from exc
+    except HostedError as exc:
+        raise HTTPException(status_code=502, detail=f"hosted provider error: {exc}") from exc
 
     return TranslateResponse(
         cached=result.fully_cached,
@@ -205,10 +206,11 @@ async def summarize(req: SummarizeRequest, request: Request) -> SummarizeRespons
                             headers={"X-Backend-State": "spend-cap-exceeded"}) from exc
     except BackendUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except NebiusTransientError as exc:
-        raise HTTPException(status_code=502, detail=f"nebius transient failure: {exc}") from exc
-    except NebiusError as exc:
-        raise HTTPException(status_code=502, detail=f"nebius error: {exc}") from exc
+    except HostedTransientError as exc:
+        raise HTTPException(status_code=502,
+                            detail=f"hosted provider transient failure: {exc}") from exc
+    except HostedError as exc:
+        raise HTTPException(status_code=502, detail=f"hosted provider error: {exc}") from exc
     return SummarizeResponse(lang=result.lang, summaries=result.summaries, cached=result.cached,
                              backend=result.backend, cost_usd=result.cost_usd)
 
@@ -229,9 +231,9 @@ async def detect(req: DetectRequest, request: Request) -> DetectResponse:
     svc = _services(request).translation
     if any(not t or not t.strip() for t in req.texts):
         raise HTTPException(status_code=400, detail="every text must be non-empty")
-    if req.backend is not TranslationBackend.NEBIUS:
+    if req.backend is not TranslationBackend.HOSTED:
         raise HTTPException(status_code=400,
-                            detail="language detection is served by the nebius backend only")
+                            detail="language detection is served by the hosted backend only")
     window = asyncio.Semaphore(request.app.state.settings.batch_max_concurrency)
     chunks = [req.texts[i:i + DETECT_CHUNK] for i in range(0, len(req.texts), DETECT_CHUNK)]
 
@@ -285,15 +287,31 @@ async def embed(req: EmbedRequest, request: Request) -> EmbedResponse:
         raise HTTPException(status_code=502, detail=f"mistral transient failure: {exc}") from exc
     except MistralError as exc:
         raise HTTPException(status_code=502, detail=f"mistral error: {exc}") from exc
-    except NebiusTransientError as exc:
-        raise HTTPException(status_code=502, detail=f"nebius transient failure: {exc}") from exc
-    except NebiusError as exc:
-        raise HTTPException(status_code=502, detail=f"nebius error: {exc}") from exc
+    except HostedTransientError as exc:
+        raise HTTPException(status_code=502,
+                            detail=f"hosted provider transient failure: {exc}") from exc
+    except HostedError as exc:
+        raise HTTPException(status_code=502, detail=f"hosted provider error: {exc}") from exc
 
     return EmbedResponse(
         cached=result.cached, backend=result.backend, dim=result.dim,
         vector=result.vector, encoder_id=result.encoder_id,
     )
+
+
+@router.get("/spend")
+async def spend(request: Request) -> dict:
+    """What each paid backend has cost today and this month (UTC), against
+    its limits: the same ledger the limits are enforced from."""
+    services = _services(request)
+    caps = [services.translation.hosted_spend_cap, services.translation.mistral_spend_cap]
+    settings = request.app.state.settings
+    out = [await cap.status() for cap in caps if cap is not None]
+    for row in out:
+        if row["backend"] == "hosted":
+            row["provider"] = settings.hosted_provider
+            row["model"] = settings.hosted_chat_model
+    return {"backends": out}
 
 
 @router.get("/models")
@@ -449,10 +467,10 @@ async def submit_translation_job(req: JobSubmitRequest, request: Request) -> Job
     except JobRefused as exc:
         raise HTTPException(status_code=429, detail=str(exc),
                             headers={"X-Backend-State": "spend-cap-exceeded"}) from exc
-    except (NebiusBatchRefused, BackendUnavailable) as exc:
+    except (HostedBatchRefused, BackendUnavailable) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except (NebiusTransientError, NebiusError) as exc:
-        raise HTTPException(status_code=502, detail=f"nebius: {exc}") from exc
+    except (HostedTransientError, HostedError) as exc:
+        raise HTTPException(status_code=502, detail=f"hosted provider: {exc}") from exc
     return _job_response(job)
 
 
@@ -470,8 +488,8 @@ async def translation_job(job_id: str, request: Request) -> JobResponse:
         job = await _jobs(request).status(job_id)
     except BackendUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except (NebiusTransientError, NebiusError) as exc:
-        raise HTTPException(status_code=502, detail=f"nebius: {exc}") from exc
+    except (HostedTransientError, HostedError) as exc:
+        raise HTTPException(status_code=502, detail=f"hosted provider: {exc}") from exc
     if job is None:
         raise HTTPException(status_code=404, detail=f"no job {job_id}")
     return _job_response(job)

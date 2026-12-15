@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from src.api.deps import Services
 from src.api.routes import router
-from src.backends.nebius import NebiusBatchRefused, NebiusError, NebiusTransientError
+from src.backends.hosted import HostedBatchRefused, HostedError, HostedTransientError
 from src.cache.jobs import ItemResult, JobRecord
 from src.domain.models import BackendUnavailable
 from src.services.jobs import JobRefused
@@ -52,7 +52,16 @@ def test_a_job_is_accepted_with_its_id_and_mode():
     assert resp.status_code == 202
     assert resp.json()["job_id"] == "j1" and resp.json()["results"] is None
     items, backend, mode = jobs.submitted[0]
-    assert items[0].text == "Roboty budowlane" and backend.value == "nebius" and mode == "auto"
+    assert items[0].text == "Roboty budowlane" and backend.value == "hosted" and mode == "auto"
+
+
+def test_a_caller_still_naming_nebius_gets_the_hosted_backend():
+    """"nebius" named the hosted backend while Nebius was the only provider;
+    the translator still sends it until its own setting changes."""
+    jobs = FakeJobs()
+    resp = _client(jobs).post("/translate/jobs", json={**_BODY, "backend": "nebius"})
+    assert resp.status_code == 202
+    assert jobs.submitted[0][1].value == "hosted"
 
 
 def test_a_completed_job_returns_every_result():
@@ -76,10 +85,10 @@ def test_an_unknown_job_is_404():
 @pytest.mark.parametrize("exc, status", [
     (ValueError("dup ids"), 400),
     (JobRefused("cap"), 429),
-    (NebiusBatchRefused("403"), 503),
+    (HostedBatchRefused("403"), 503),
     (BackendUnavailable("no key"), 503),
-    (NebiusTransientError("502"), 502),
-    (NebiusError("400"), 502),
+    (HostedTransientError("502"), 502),
+    (HostedError("400"), 502),
 ])
 def test_submission_failures_map_to_what_the_caller_should_do(exc, status):
     assert _client(FakeJobs(submit_raises=exc)).post(
@@ -88,7 +97,7 @@ def test_submission_failures_map_to_what_the_caller_should_do(exc, status):
 
 @pytest.mark.parametrize("exc, status", [
     (BackendUnavailable("no key"), 503),
-    (NebiusTransientError("502"), 502),
+    (HostedTransientError("502"), 502),
 ])
 def test_a_status_the_provider_cannot_answer_is_retried_later(exc, status):
     assert _client(FakeJobs(status_raises=exc)).get("/translate/jobs/j1").status_code == status

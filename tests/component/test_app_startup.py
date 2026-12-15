@@ -65,7 +65,7 @@ class _FakeJobStore:
 def test_the_job_worker_runs_for_the_life_of_the_app(cache, monkeypatch):
     monkeypatch.setattr(app_module, "JobStore", _FakeJobStore)
     _FakeJobStore.claims = []
-    settings = Settings(database_url="postgresql://unused", nebius_api_key="test-nebius")
+    settings = Settings(database_url="postgresql://unused", hosted_api_key="test-nebius")
     with TestClient(build_app(settings)) as client:
         assert client.get("/healthz").status_code == 200
         jobs = client.app.state.services.jobs
@@ -77,17 +77,17 @@ def test_the_job_worker_runs_for_the_life_of_the_app(cache, monkeypatch):
 
 def test_the_app_starts_with_both_paid_providers(cache):
     settings = Settings(database_url="postgresql://unused",
-                        mistral_api_key="test-mistral", nebius_api_key="test-nebius")
+                        mistral_api_key="test-mistral", hosted_api_key="test-nebius")
     with TestClient(build_app(settings)) as client:
         translation = client.app.state.services.translation
-        assert translation.mistral is not None and translation.nebius is not None
+        assert translation.mistral is not None and translation.hosted is not None
     assert cache.closed
 
 
 def test_a_provider_without_a_key_is_absent_not_broken(cache):
     settings = Settings(database_url="postgresql://unused",
-                        mistral_api_key=None, nebius_api_key=None)
+                        mistral_api_key=None, hosted_api_key=None)
     with TestClient(build_app(settings)) as client:
         translation = client.app.state.services.translation
-        assert translation.mistral is None and translation.nebius is None
+        assert translation.mistral is None and translation.hosted is None
     assert cache.closed

@@ -22,7 +22,7 @@ class MistralTransientError(Exception):
 
 
 # Language names, the prompt and the retry policy live in openai_chat:
-# Nebius speaks the same protocol and must not drift from this one.
+# The hosted backend speaks the same protocol and must not drift from this one.
 
 
 # MistralBackend is a configuration-bag dataclass for a single hosted backend;

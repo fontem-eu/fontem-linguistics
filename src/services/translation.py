@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from loguru import logger
 
 from src.backends.mistral import MistralBackend, MistralError, MistralTransientError
-from src.backends.nebius import NebiusBackend, NebiusError, NebiusTransientError
+from src.backends.hosted import HostedBackend, HostedError, HostedTransientError
 from src.backends.nllb_local import NllbLocalBackend
 from src.backends.openai_chat import LANG_FULLNAMES, UNDETERMINED
 from src.cache.postgres import PostgresCache
@@ -32,9 +32,9 @@ from src.infra.spend_cap import SpendCap
 UNDETERMINED_CACHE_KEY = f"{UNDETERMINED}#2"
 
 
-#: The model every Nebius translation cached before the model became part of
-#: the cache key was made by: its entries keep the bare "nebius" key, so a
-#: switch back to it is served from them instead of paid for again.
+#: The model every hosted translation cached before the model became part of
+#: the cache key was made by (on Nebius): its entries keep the bare "nebius"
+#: key, so a switch back to it is served from them instead of paid for again.
 LEGACY_NEBIUS_MODEL = "google/gemma-3-27b-it"
 
 
@@ -72,11 +72,14 @@ class TranslationService:  # pylint: disable=too-many-instance-attributes
     nllb: NllbLocalBackend | None
     mistral_breaker: CircuitBreaker
     mistral_spend_cap: SpendCap
-    # Nebius arrives with its own breaker and cap: one provider degrading
-    # must not trip the other, and the budgets are not shared.
-    nebius: NebiusBackend | None = None
-    nebius_breaker: CircuitBreaker | None = None
-    nebius_spend_cap: SpendCap | None = None
+    # The hosted backend arrives with its own breaker and cap: one provider
+    # degrading must not trip the other, and the budgets are not shared.
+    hosted: HostedBackend | None = None
+    hosted_breaker: CircuitBreaker | None = None
+    hosted_spend_cap: SpendCap | None = None
+    #: HOSTED_CACHE_KEY: where the hosted backend's translations are cached
+    #: ("" = "hosted:<model>"); see `cache_backend`.
+    hosted_cache_key: str = ""
 
     async def translate(
         self,
@@ -147,8 +150,8 @@ class TranslationService:  # pylint: disable=too-many-instance-attributes
         text pays nothing."""
         if not text or not text.strip():
             raise ValueError("text must be non-empty")
-        if backend is not TranslationBackend.NEBIUS:
-            raise ValueError("summaries are written by the nebius backend only")
+        if backend is not TranslationBackend.HOSTED:
+            raise ValueError("summaries are written by the hosted backend only")
         lang = summary_language(source_lang)
         summary, cost, cached = await self._summary(text, lang, max_chars, about, backend)
         summaries = {lang: summary}
@@ -169,68 +172,78 @@ class TranslationService:  # pylint: disable=too-many-instance-attributes
         hit = await self.cache.get_translations(text, key, [lang], cache_key)
         if lang in hit:
             return hit[lang], 0.0, True
-        summary, cost = await self._call_nebius_summary(text, lang, max_chars, about)
+        summary, cost = await self._call_hosted_summary(text, lang, max_chars, about)
         await self.cache.put_translations(text, key, cache_key, {lang: summary})
         return summary, cost, False
 
-    async def _call_nebius_summary(self, text: str, lang: str, max_chars: int,
+    async def _call_hosted_summary(self, text: str, lang: str, max_chars: int,
                                    about: str | None) -> tuple[str, float]:
         """Breaker, reserve, call, settle — as for a translation."""
-        await self._nebius_ready()
-        estimate = self.nebius.estimate_chat_usd(len(text), 2)
-        await self.nebius_spend_cap.reserve(estimate)
+        await self._hosted_ready()
+        estimate = self.hosted.estimate_chat_usd(len(text), 2)
+        await self.hosted_spend_cap.reserve(estimate)
         try:
-            summary, actual = await self.nebius.summarize_with_cost(text, lang, max_chars, about)
-        except (NebiusTransientError, NebiusError) as exc:
-            await self.nebius_breaker.record_failure()
-            await self.nebius_spend_cap.release(estimate)
-            logger.warning("nebius summarize failure: {}", exc)
+            summary, actual = await self.hosted.summarize_with_cost(text, lang, max_chars, about)
+        except (HostedTransientError, HostedError) as exc:
+            await self.hosted_breaker.record_failure()
+            await self.hosted_spend_cap.release(estimate)
+            logger.warning("{} summarize failure: {}", self._provider(), exc)
             raise
-        await self.nebius_spend_cap.finalize(estimate, actual)
-        await self.nebius_breaker.record_success()
+        await self.hosted_spend_cap.finalize(estimate, actual)
+        await self.hosted_breaker.record_success()
         return summary, actual
 
-    async def _nebius_ready(self) -> None:
-        """Raise unless Nebius is configured and its breaker lets a call through."""
-        if self.nebius is None or self.nebius_breaker is None or self.nebius_spend_cap is None:
-            raise BackendUnavailable("nebius backend not configured")
-        if not await self.nebius_breaker.allow():
-            raise CircuitOpen("nebius circuit breaker is open")
+    async def _hosted_ready(self) -> None:
+        """Raise unless the hosted backend is configured and its breaker lets a
+        call through."""
+        if self.hosted is None or self.hosted_breaker is None or self.hosted_spend_cap is None:
+            raise BackendUnavailable("hosted backend not configured")
+        if not await self.hosted_breaker.allow():
+            raise CircuitOpen(f"{self._provider()} circuit breaker is open")
+
+    def _provider(self) -> str:
+        return self.hosted.provider if self.hosted is not None else "hosted"
 
     def cache_backend(self, backend: TranslationBackend) -> str:
-        """The backend component of the cache key. For Nebius it names the
-        model, so a translation is only reused while the model that made it
-        is the one configured; the legacy model keeps the bare key."""
-        if (backend is TranslationBackend.NEBIUS and self.nebius is not None
-                and self.nebius.chat_model != LEGACY_NEBIUS_MODEL):
-            return f"{backend.value}:{self.nebius.chat_model}"
-        return backend.value
+        """The backend component of the cache key. For the hosted backend it
+        names the model, so a translation is only reused while the model that
+        made it is the one configured. HOSTED_CACHE_KEY overrides it: another
+        provider serving the same model reads what the first one translated.
+        The legacy model keeps the bare key its entries were written under."""
+        if backend is not TranslationBackend.HOSTED or self.hosted is None:
+            return backend.value
+        if self.hosted_cache_key:
+            return self.hosted_cache_key
+        if self.hosted.chat_model == LEGACY_NEBIUS_MODEL:
+            return "nebius"
+        return f"{backend.value}:{self.hosted.chat_model}"
 
     async def detect(self, texts: list[str], backend: TranslationBackend) -> DetectionResult:
-        """Identify each text's language in one call. Nebius only.
+        """Identify each text's language in one call. Hosted backend only.
 
         Not cached: a caller that needs the answer again keeps it, and the
         call costs a fraction of a translation. Same breaker and budget as
-        Nebius translation, so detection cannot outspend the daily cap.
+        hosted translation, so detection cannot outspend the caps.
         """
         if not texts or any(not t or not t.strip() for t in texts):
             raise ValueError("every text must be non-empty")
-        if backend is not TranslationBackend.NEBIUS:
-            raise ValueError("language detection is served by the nebius backend only")
-        await self._nebius_ready()
+        if backend is not TranslationBackend.HOSTED:
+            raise ValueError("language detection is served by the hosted backend only")
+        await self._hosted_ready()
 
-        estimate = self.nebius.estimate_detect_usd(sum(len(t) for t in texts), len(texts))
-        await self.nebius_spend_cap.reserve(estimate)
+        estimate = self.hosted.estimate_detect_usd(sum(len(t) for t in texts), len(texts))
+        await self.hosted_spend_cap.reserve(estimate)
         try:
-            langs, actual = await self.nebius.detect_with_cost(texts)
-        except (NebiusTransientError, NebiusError) as exc:
-            await self.nebius_breaker.record_failure()
-            await self.nebius_spend_cap.release(estimate)
-            logger.warning("nebius detect failure: {}", exc)
+            langs, actual = await self.hosted.detect_with_cost(texts)
+        except (HostedTransientError, HostedError) as exc:
+            await self.hosted_breaker.record_failure()
+            await self.hosted_spend_cap.release(estimate)
+            logger.warning("{} detect failure: {}", self._provider(), exc)
             raise
-        await self.nebius_spend_cap.finalize(estimate, actual)
-        await self.nebius_breaker.record_success()
-        return DetectionResult(langs=langs, model=f"nebius:{self.nebius.chat_model}",
+        await self.hosted_spend_cap.finalize(estimate, actual)
+        await self.hosted_breaker.record_success()
+        model = f"{self.hosted.provider}:{self.hosted.chat_model}"
+        return DetectionResult(langs=langs, model=model,
                                cost_usd=actual)
 
     async def _call_backend(
@@ -244,8 +257,8 @@ class TranslationService:  # pylint: disable=too-many-instance-attributes
         billed — the local backends, and any path that only read cache."""
         if backend is TranslationBackend.MISTRAL:
             return await self._call_mistral(text, source_lang, missing), 0.0
-        if backend is TranslationBackend.NEBIUS:
-            return await self._call_nebius(text, source_lang, missing)
+        if backend is TranslationBackend.HOSTED:
+            return await self._call_hosted(text, source_lang, missing)
         return await self._call_nllb(text, source_lang, missing), 0.0
 
     async def _call_mistral(
@@ -269,7 +282,7 @@ class TranslationService:  # pylint: disable=too-many-instance-attributes
         await self.mistral_breaker.record_success()
         return result
 
-    async def _call_nebius(
+    async def _call_hosted(
         self, text: str, source_lang: str, missing: list[str]
     ) -> tuple[dict[str, str], float]:
         """Same shape as Mistral: breaker, reserve, call, settle.
@@ -278,20 +291,20 @@ class TranslationService:  # pylint: disable=too-many-instance-attributes
         provider's usage block actually charged, so a title that translates
         longer than guessed cannot walk past the cap unnoticed.
         """
-        await self._nebius_ready()
+        await self._hosted_ready()
 
-        estimate = self.nebius.estimate_chat_usd(len(text), len(missing))
-        await self.nebius_spend_cap.reserve(estimate)
+        estimate = self.hosted.estimate_chat_usd(len(text), len(missing))
+        await self.hosted_spend_cap.reserve(estimate)
 
         try:
-            result, actual = await self.nebius.translate_with_cost(text, source_lang, missing)
-        except (NebiusTransientError, NebiusError) as exc:
-            await self.nebius_breaker.record_failure()
-            await self.nebius_spend_cap.release(estimate)
-            logger.warning("nebius translate failure: {}", exc)
+            result, actual = await self.hosted.translate_with_cost(text, source_lang, missing)
+        except (HostedTransientError, HostedError) as exc:
+            await self.hosted_breaker.record_failure()
+            await self.hosted_spend_cap.release(estimate)
+            logger.warning("{} translate failure: {}", self._provider(), exc)
             raise
-        await self.nebius_spend_cap.finalize(estimate, actual)
-        await self.nebius_breaker.record_success()
+        await self.hosted_spend_cap.finalize(estimate, actual)
+        await self.hosted_breaker.record_success()
         return result, actual
 
     async def _call_nllb(

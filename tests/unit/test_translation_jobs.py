@@ -11,11 +11,12 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from src.backends.nebius import (
-    NebiusBackend,
-    NebiusBatchRefused,
-    NebiusError,
-    NebiusTransientError,
+from src.backends.hosted import (
+    HostedBackend,
+    HostedBatchRefused,
+    HostedError,
+    HostedRefused,
+    HostedTransientError,
 )
 from src.cache.jobs import COMPLETED, FAILED, QUEUED, RUNNING, JobItem
 from src.domain.models import (
@@ -32,7 +33,7 @@ from src.services.translation import TranslationService, cache_source
 
 pytestmark = pytest.mark.asyncio
 
-NEBIUS = TranslationBackend.NEBIUS
+HOSTED = TranslationBackend.HOSTED
 TARGETS = ["en", "de"]
 
 
@@ -121,11 +122,12 @@ class FakeTranslation:
     to what translating it does: an exception, or a list of outcomes."""
 
     cache_backend = TranslationService.cache_backend      # the real key rule
+    hosted_cache_key = ""
 
-    def __init__(self, nebius=None, cap_usd: float = 10.0, script=None) -> None:
+    def __init__(self, hosted=None, cap_usd: float = 10.0, script=None) -> None:
         self.cache = FakeCache()
-        self.nebius = nebius
-        self.nebius_spend_cap = SpendCap(daily_cap_usd=cap_usd)
+        self.hosted = hosted
+        self.hosted_spend_cap = SpendCap(daily_cap_usd=cap_usd)
         self.mistral_spend_cap = SpendCap(daily_cap_usd=cap_usd)
         self.script = script or {}
         self.calls: list[str] = []
@@ -210,10 +212,10 @@ class ProviderApi:  # pylint: disable=too-many-instance-attributes
         return httpx.Response(404, json={"detail": path})
 
 
-def _nebius(api: ProviderApi) -> NebiusBackend:
+def _hosted(api: ProviderApi) -> HostedBackend:
     client = httpx.AsyncClient(transport=httpx.MockTransport(api),
                                base_url="https://api.studio.nebius.com/v1")
-    return NebiusBackend(
+    return HostedBackend(
         api_url="https://api.studio.nebius.com/v1", api_key="test-key-never-used",
         chat_model="google/gemma-3-27b-it", timeout_s=5.0, max_retries=0,
         price_input_per_mtok=0.10, price_output_per_mtok=0.30, client=client)
@@ -240,7 +242,7 @@ async def _run_claimed(jobs: TranslationJobs) -> None:
 async def test_a_realtime_job_translates_every_item_in_submission_order():
     translation = FakeTranslation()
     jobs, store = _jobs(translation, mode="realtime")
-    job = await jobs.submit(_items("b", "a", "c"), NEBIUS)
+    job = await jobs.submit(_items("b", "a", "c"), HOSTED)
     assert (job.mode, job.status, job.n_items) == ("realtime", QUEUED, 3)
     await _run_claimed(jobs)
     done = await jobs.status(job.job_id)
@@ -255,28 +257,33 @@ async def test_each_item_failure_says_whether_sending_it_again_can_help():
     translation = FakeTranslation(script={
         "spent": SpendCapExceeded("cap"),
         "unset": BackendUnavailable("no key"),
-        "bad": NebiusError("missing target(s): ['de']"),
+        "bad": HostedError("missing target(s): ['de']"),
         "flaky": [CircuitOpen("open"), None],
-        "down": NebiusTransientError("502"),
+        "down": HostedTransientError("502"),
+        "broke": HostedRefused("status=402 credit_balance_exhausted"),
     })
     jobs, _ = _jobs(translation, mode="realtime")
-    job = await jobs.submit(_items("spent", "unset", "bad", "flaky", "down"), NEBIUS)
+    job = await jobs.submit(_items("spent", "unset", "bad", "flaky", "down", "broke"), HOSTED)
     await _run_claimed(jobs)
     got = {r.id: r for r in (await jobs.status(job.job_id)).results}
     assert got["spent"].retryable and "SpendCapExceeded" in got["spent"].error
     assert got["unset"].retryable
     assert not got["bad"].retryable and "missing target" in got["bad"].error
     assert got["flaky"].translations and got["flaky"].error is None
-    assert got["down"].retryable and "NebiusTransientError" in got["down"].error
+    assert got["down"].retryable and "HostedTransientError" in got["down"].error
     assert translation.calls.count("down") == 4        # waited out, then handed back
+    # An account without credit is the provider's refusal, not the text's:
+    # handed back with its attempts intact (2026-12-14: 9,559 titles used up
+    # their three attempts overnight on Nebius's 402).
+    assert got["broke"].retryable and "HostedRefused" in got["broke"].error
 
 
 async def test_a_realtime_job_is_refused_once_the_budget_is_spent():
     translation = FakeTranslation(cap_usd=1.0)
-    await translation.nebius_spend_cap.reserve(1.0)
+    await translation.hosted_spend_cap.reserve(1.0)
     jobs, _ = _jobs(translation, mode="realtime")
     with pytest.raises(JobRefused):
-        await jobs.submit(_items("a"), NEBIUS)
+        await jobs.submit(_items("a"), HOSTED)
 
 
 async def test_the_worker_runs_submitted_jobs_and_survives_a_failing_pass():
@@ -298,7 +305,7 @@ async def test_stopping_hands_running_jobs_back_for_another_pod():
     gate = asyncio.Event()
     translation = FakeTranslation(script={"slow": gate})
     jobs, store = _jobs(translation, mode="realtime")
-    job = await jobs.submit(_items("slow"), NEBIUS)
+    job = await jobs.submit(_items("slow"), HOSTED)
     await jobs._claim()                                     # pylint: disable=protected-access
     await asyncio.sleep(0)
     assert store.claims == {job.job_id: jobs.worker_id}
@@ -309,7 +316,7 @@ async def test_stopping_hands_running_jobs_back_for_another_pod():
 async def test_a_job_whose_result_cannot_be_stored_is_handed_back():
     jobs, store = _jobs(FakeTranslation(), mode="realtime")
     store.fail_finish = 1
-    job = await jobs.submit(_items("a"), NEBIUS)
+    job = await jobs.submit(_items("a"), HOSTED)
     await _run_claimed(jobs)
     assert job.job_id not in store.claims
     assert store.jobs[job.job_id].status == RUNNING
@@ -319,7 +326,7 @@ async def test_the_claim_is_renewed_while_a_long_job_runs():
     gate = asyncio.Event()
     jobs, store = _jobs(FakeTranslation(script={"slow": gate}), mode="realtime", lease_s=0.03)
     store.heartbeat_answers = [OSError("blip"), False]
-    job = await jobs.submit(_items("slow"), NEBIUS)
+    job = await jobs.submit(_items("slow"), HOSTED)
     await jobs._claim()                                     # pylint: disable=protected-access
     await asyncio.sleep(0.08)
     gate.set()
@@ -352,13 +359,13 @@ async def test_a_provider_job_sends_only_what_the_cache_cannot_answer():
     output, errors = _provider_output()
     api = ProviderApi(state="in_progress", output=output, errors=errors)
     api.chat_answers = [_tagged_completion({"en": "C-en", "de": "C-de"}, 300, 60)]
-    translation = FakeTranslation(nebius=_nebius(api))
+    translation = FakeTranslation(hosted=_hosted(api))
     translation.cache.rows[("a", "pl", "nebius")] = {"en": "A-en", "de": "A-de"}
     jobs, _ = _jobs(translation, mode="provider")
-    job = await jobs.submit(_items("a", "b", "c", "d", "e", "f", "g"), NEBIUS)
+    job = await jobs.submit(_items("a", "b", "c", "d", "e", "f", "g"), HOSTED)
     assert (job.mode, job.status) == ("provider", QUEUED)
     assert '"custom_id": "b"' in api.uploads[0] and '"custom_id": "a"' not in api.uploads[0]
-    reserved = translation.nebius_spend_cap.spent_usd
+    reserved = translation.hosted_spend_cap.spent_usd
     assert reserved > 0
 
     assert (await jobs.status(job.job_id)).status == RUNNING
@@ -380,7 +387,7 @@ async def test_a_provider_job_sends_only_what_the_cache_cannot_answer():
     retry_cost = (300 * 0.10 + 60 * 0.30) / 1_000_000          # real-time prices
     assert got["c"].cost_usd == pytest.approx((100 * 0.05 + 100 * 0.15) / 1_000_000 + retry_cost)
     assert done.cost_usd == pytest.approx(batch_cost + retry_cost)
-    assert translation.nebius_spend_cap.spent_usd == pytest.approx(batch_cost + retry_cost)
+    assert translation.hosted_spend_cap.spent_usd == pytest.approx(batch_cost + retry_cost)
     assert translation.cache.puts == [("b", "pl", "nebius", {"en": "B-en", "de": "B-de"}),
                                       ("c", "pl", "nebius", {"en": "C-en", "de": "C-de"})]
     again = await jobs.status(job.job_id)                   # final: the provider is not asked
@@ -397,9 +404,9 @@ async def test_an_unreadable_line_whose_tagged_retry_fails_too_is_an_error_with_
                                               "body": _completion({"en": "B-en"}, 100, 100)}}]
     api = ProviderApi(output=output)
     api.chat_answers = [_tagged_completion({"en": "A-en"})]     # "de" missing again; b gets a 404
-    translation = FakeTranslation(nebius=_nebius(api))
+    translation = FakeTranslation(hosted=_hosted(api))
     jobs, _ = _jobs(translation, mode="provider")
-    job = await jobs.submit(_items("a", "b"), NEBIUS)
+    job = await jobs.submit(_items("a", "b"), HOSTED)
     done = await jobs.status(job.job_id)
     got = {r.id: r for r in done.results}
     assert "tagged response" in got["a"].error and not got["a"].retryable
@@ -421,10 +428,10 @@ async def test_a_batch_line_that_cuts_a_translation_short_has_that_language_aske
         {"en": "We support the ", "de": german}, 100, 100)}}]
     api = ProviderApi(output=output)
     api.chat_answers = [_tagged_completion({"en": english}, 300, 60)]
-    translation = FakeTranslation(nebius=_nebius(api))
+    translation = FakeTranslation(hosted=_hosted(api))
     jobs, _ = _jobs(translation, mode="provider")
     job = await jobs.submit([JobItem(id="goal", text=goal, source_lang="pl",
-                                     targets=list(TARGETS))], NEBIUS)
+                                     targets=list(TARGETS))], HOSTED)
     (got,) = (await jobs.status(job.job_id)).results
     assert got.translations == {"en": english, "de": german} and not got.error
     assert len(api.chats) == 1
@@ -437,70 +444,70 @@ async def test_a_batch_line_that_cuts_a_translation_short_has_that_language_aske
 
 async def test_a_job_the_cache_answers_in_full_never_reaches_the_provider():
     api = ProviderApi()
-    translation = FakeTranslation(nebius=_nebius(api))
+    translation = FakeTranslation(hosted=_hosted(api))
     translation.cache.rows[("a", "pl", "nebius")] = {"en": "A-en", "de": "A-de"}
     jobs, _ = _jobs(translation, mode="provider")
-    job = await jobs.submit(_items("a"), NEBIUS)
+    job = await jobs.submit(_items("a"), HOSTED)
     assert job.status == COMPLETED and job.results[0].translations["de"] == "A-de"
     assert not api.uploads
 
 
 async def test_a_batch_the_provider_lost_fails_the_job_and_frees_the_budget():
     api = ProviderApi(state="expired", batch_errors={"data": [{"message": "timed out"}]})
-    translation = FakeTranslation(nebius=_nebius(api))
+    translation = FakeTranslation(hosted=_hosted(api))
     jobs, _ = _jobs(translation, mode="provider")
-    job = await jobs.submit(_items("a"), NEBIUS)
+    job = await jobs.submit(_items("a"), HOSTED)
     done = await jobs.status(job.job_id)
     assert done.status == FAILED and "expired" in done.error and done.results is None
-    assert translation.nebius_spend_cap.spent_usd == 0
+    assert translation.hosted_spend_cap.spent_usd == 0
 
 
 async def test_a_reservation_from_an_earlier_day_is_not_settled_today():
     output, _ = _provider_output()
-    translation = FakeTranslation(nebius=_nebius(ProviderApi(output=output)))
+    translation = FakeTranslation(hosted=_hosted(ProviderApi(output=output)))
     jobs, store = _jobs(translation, mode="provider")
-    job = await jobs.submit(_items("b"), NEBIUS)
-    reserved = translation.nebius_spend_cap.spent_usd
+    job = await jobs.submit(_items("b"), HOSTED)
+    reserved = translation.hosted_spend_cap.spent_usd
     store.jobs[job.job_id].reserved_on = dt.date(2026, 1, 1)
     assert (await jobs.status(job.job_id)).status == COMPLETED
-    assert translation.nebius_spend_cap.spent_usd == reserved
+    assert translation.hosted_spend_cap.spent_usd == reserved
 
 
 async def test_a_batch_over_budget_is_refused_before_anything_is_uploaded():
     api = ProviderApi()
-    translation = FakeTranslation(nebius=_nebius(api), cap_usd=1e-9)
+    translation = FakeTranslation(hosted=_hosted(api), cap_usd=1e-9)
     jobs, _ = _jobs(translation, mode="provider")
     with pytest.raises(JobRefused):
-        await jobs.submit(_items("a"), NEBIUS)
+        await jobs.submit(_items("a"), HOSTED)
     assert not api.uploads
 
 
 async def test_a_refused_batch_in_provider_mode_is_the_callers_to_handle():
     api = ProviderApi(create_status=403)
-    translation = FakeTranslation(nebius=_nebius(api))
+    translation = FakeTranslation(hosted=_hosted(api))
     jobs, _ = _jobs(translation, mode="provider")
-    with pytest.raises(NebiusBatchRefused):
-        await jobs.submit(_items("a"), NEBIUS)
-    assert translation.nebius_spend_cap.spent_usd == 0
+    with pytest.raises(HostedBatchRefused):
+        await jobs.submit(_items("a"), HOSTED)
+    assert translation.hosted_spend_cap.spent_usd == 0
 
 
 async def test_auto_runs_the_job_here_when_the_provider_refuses_and_asks_again_later():
     api = ProviderApi(create_status=403)
     now = [0.0]
-    translation = FakeTranslation(nebius=_nebius(api))
+    translation = FakeTranslation(hosted=_hosted(api))
     jobs, _ = _jobs(translation, mode="auto", provider_retry_s=900, clock=lambda: now[0])
-    first = await jobs.submit(_items("a"), NEBIUS)
-    second = await jobs.submit(_items("b"), NEBIUS)
+    first = await jobs.submit(_items("a"), HOSTED)
+    second = await jobs.submit(_items("b"), HOSTED)
     assert (first.mode, second.mode, api.creates) == ("realtime", "realtime", 1)
     now[0] = 901.0
     api.create_status = 200
-    third = await jobs.submit(_items("c"), NEBIUS)
+    third = await jobs.submit(_items("c"), HOSTED)
     assert (third.mode, api.creates) == ("provider", 2)
 
 
-async def test_auto_without_nebius_runs_in_real_time():
-    jobs, _ = _jobs(FakeTranslation(nebius=None), mode="auto")
-    assert (await jobs.submit(_items("a"), NEBIUS)).mode == "realtime"
+async def test_auto_without_hosted_runs_in_real_time():
+    jobs, _ = _jobs(FakeTranslation(hosted=None), mode="auto")
+    assert (await jobs.submit(_items("a"), HOSTED)).mode == "realtime"
 
 
 async def test_a_text_of_several_lines_is_translated_here_not_in_a_provider_batch():
@@ -509,43 +516,43 @@ async def test_a_text_of_several_lines_is_translated_here_not_in_a_provider_batc
     NebiusBackend._by_line): a job holding one goes a line at a time, here.
     One that does not still goes to the provider."""
     api = ProviderApi(state="in_progress")
-    jobs, _ = _jobs(FakeTranslation(nebius=_nebius(api)), mode="auto")
+    jobs, _ = _jobs(FakeTranslation(hosted=_hosted(api)), mode="auto")
     goal = JobItem(id="goal", text="We represent brewers.\n\nWe also represent maltsters.",
                    source_lang="en", targets=["de"])
-    assert (await jobs.submit([goal], NEBIUS)).mode == "realtime" and not api.uploads
-    assert (await jobs.submit(_items("a"), NEBIUS)).mode == "provider"
+    assert (await jobs.submit([goal], HOSTED)).mode == "realtime" and not api.uploads
+    assert (await jobs.submit(_items("a"), HOSTED)).mode == "provider"
     with pytest.raises(ValueError, match="several lines"):
-        await jobs.submit([goal], NEBIUS, mode="provider")
+        await jobs.submit([goal], HOSTED, mode="provider")
 
 
 async def test_a_provider_hiccup_on_submission_frees_the_reservation():
-    translation = FakeTranslation(nebius=_nebius(ProviderApi(create_status=502)))
+    translation = FakeTranslation(hosted=_hosted(ProviderApi(create_status=502)))
     jobs, _ = _jobs(translation, mode="auto")
-    with pytest.raises(NebiusTransientError):
-        await jobs.submit(_items("a"), NEBIUS)
-    assert translation.nebius_spend_cap.spent_usd == 0
+    with pytest.raises(HostedTransientError):
+        await jobs.submit(_items("a"), HOSTED)
+    assert translation.hosted_spend_cap.spent_usd == 0
 
 
 # ── Validation and lookups ───────────────────────────────────────
 
 
 @pytest.mark.parametrize("items, mode, backend", [
-    ([], None, NEBIUS),
-    (_items("a", "a"), None, NEBIUS),
-    ([JobItem(id="x", text="  ", source_lang="pl", targets=["en"])], None, NEBIUS),
-    (_items("a"), "sometime", NEBIUS),
+    ([], None, HOSTED),
+    (_items("a", "a"), None, HOSTED),
+    ([JobItem(id="x", text="  ", source_lang="pl", targets=["en"])], None, HOSTED),
+    (_items("a"), "sometime", HOSTED),
     (_items("a"), "provider", TranslationBackend.MISTRAL),
 ])
 async def test_malformed_jobs_are_rejected(items, mode, backend):
-    jobs, _ = _jobs(FakeTranslation(nebius=_nebius(ProviderApi())))
+    jobs, _ = _jobs(FakeTranslation(hosted=_hosted(ProviderApi())))
     with pytest.raises(ValueError):
         await jobs.submit(items, backend, mode)
 
 
-async def test_provider_mode_needs_nebius_configured():
-    jobs, _ = _jobs(FakeTranslation(nebius=None), mode="provider")
+async def test_provider_mode_needs_hosted_configured():
+    jobs, _ = _jobs(FakeTranslation(hosted=None), mode="provider")
     with pytest.raises(BackendUnavailable):
-        await jobs.submit(_items("a"), NEBIUS)
+        await jobs.submit(_items("a"), HOSTED)
 
 
 async def test_an_unknown_job_is_none():
@@ -558,15 +565,15 @@ async def test_a_provider_job_caches_under_the_model_that_made_it():
     legacy model's cache is not served for another model, and the new
     model's answers are cached under its own key."""
     output, _ = _provider_output()
-    nebius = _nebius(ProviderApi(output=output))
-    nebius.chat_model = "deepseek-ai/DeepSeek-V4-Flash-0731"
-    translation = FakeTranslation(nebius=nebius)
+    hosted = _hosted(ProviderApi(output=output))
+    hosted.chat_model = "deepseek-ai/DeepSeek-V4-Flash-0731"
+    translation = FakeTranslation(hosted=hosted)
     translation.cache.rows[("b", cache_source("pl"), "nebius")] = {"en": "old", "de": "alt"}
     jobs, _ = _jobs(translation, mode="provider")
-    job = await jobs.submit(_items("b"), NEBIUS)
+    job = await jobs.submit(_items("b"), HOSTED)
     assert job.status == QUEUED                       # the legacy entry did not answer it
     await jobs.status(job.job_id)
-    key = "nebius:deepseek-ai/DeepSeek-V4-Flash-0731"
+    key = "hosted:deepseek-ai/DeepSeek-V4-Flash-0731"
     assert translation.cache.puts == [("b", cache_source("pl"), key, {"en": "B-en", "de": "B-de"})]
 
 
@@ -586,9 +593,9 @@ async def test_a_summary_job_is_made_here_with_a_summary_per_language():
     summary is written, then translated), and the item's result holds the
     summary in its own language as well as in the others."""
     api = ProviderApi()
-    translation = FakeTranslation(nebius=_nebius(api))
+    translation = FakeTranslation(hosted=_hosted(api))
     jobs, store = _jobs(translation, mode="auto")
-    job = await jobs.submit([_summary_item()], NEBIUS)
+    job = await jobs.submit([_summary_item()], HOSTED)
     assert job.mode == "realtime" and not api.uploads
     await _run_claimed(jobs)
     done = store.jobs[job.job_id]
@@ -603,8 +610,8 @@ async def test_a_summary_job_is_made_here_with_a_summary_per_language():
 
 
 async def test_a_summary_cannot_be_forced_into_a_provider_batch():
-    jobs, _store = _jobs(FakeTranslation(nebius=_nebius(ProviderApi())), mode="auto")
+    jobs, _store = _jobs(FakeTranslation(hosted=_hosted(ProviderApi())), mode="auto")
     with pytest.raises(ValueError, match="summaries"):
-        await jobs.submit([_summary_item()], NEBIUS, mode="provider")
+        await jobs.submit([_summary_item()], HOSTED, mode="provider")
     with pytest.raises(ValueError, match="unknown task"):
-        await jobs.submit([_summary_item(task="paraphrase")], NEBIUS)
+        await jobs.submit([_summary_item(task="paraphrase")], HOSTED)

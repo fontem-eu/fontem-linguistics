@@ -11,14 +11,14 @@ from src.api.deps import Services
 from src.api.routes import router
 from src.backends.labse_local import LabseLocalBackend
 from src.backends.mistral import MistralBackend
-from src.backends.nebius import NebiusBackend
+from src.backends.hosted import HostedBackend
 from src.backends.nllb_local import NllbLocalBackend
 from src.cache.jobs import SCHEMA_SQL as JOBS_SCHEMA_SQL
 from src.cache.jobs import JobStore
 from src.cache.postgres import PostgresCache
 from src.infra.circuit_breaker import CircuitBreaker
 from src.infra.config import Settings, get_settings
-from src.infra.spend_cap import SpendCap
+from src.infra.spend_cap import SCHEMA_SQL as SPEND_SCHEMA_SQL, PostgresSpendCap
 from src.services.embedding import EmbeddingService
 from src.services.jobs import TranslationJobs
 from src.services.translation import TranslationService
@@ -26,7 +26,7 @@ from src.services.translation import TranslationService
 
 def _build_hosted_backends(
     settings: Settings,
-) -> tuple[MistralBackend | None, NebiusBackend | None]:
+) -> tuple[MistralBackend | None, HostedBackend | None]:
     """The two paid providers, each built only if it has a key.
 
     Lifted out of `lifespan` because it is configuration assembly, not
@@ -47,21 +47,23 @@ def _build_hosted_backends(
             price_embed_per_mtok=settings.mistral_price_embed_per_mtok,
         )
 
-    nebius: NebiusBackend | None = None
-    if settings.nebius_api_key:
-        nebius = NebiusBackend.build(
-            api_url=settings.nebius_api_url,
-            api_key=settings.nebius_api_key,
-            chat_model=settings.nebius_chat_model,
-            timeout_s=settings.nebius_timeout_s,
-            max_retries=settings.nebius_max_retries,
-            price_input_per_mtok=settings.nebius_price_input_per_mtok,
-            price_output_per_mtok=settings.nebius_price_output_per_mtok,
-            batch_price_input_per_mtok=settings.nebius_batch_price_input_per_mtok,
-            batch_price_output_per_mtok=settings.nebius_batch_price_output_per_mtok,
-            chat_extra=settings.nebius_chat_extra,
+    hosted: HostedBackend | None = None
+    if settings.hosted_api_key:
+        hosted = HostedBackend.build(
+            api_url=settings.hosted_api_url,
+            api_key=settings.hosted_api_key,
+            chat_model=settings.hosted_chat_model,
+            timeout_s=settings.hosted_timeout_s,
+            max_retries=settings.hosted_max_retries,
+            price_input_per_mtok=settings.hosted_price_input_per_mtok,
+            price_output_per_mtok=settings.hosted_price_output_per_mtok,
+            batch_price_input_per_mtok=settings.hosted_batch_price_input_per_mtok,
+            batch_price_output_per_mtok=settings.hosted_batch_price_output_per_mtok,
+            chat_extra=settings.hosted_chat_extra,
+            provider=settings.hosted_provider,
+            price_cached_input_per_mtok=settings.hosted_price_cached_input_per_mtok,
         )
-    return mistral, nebius
+    return mistral, hosted
 
 
 def _build_jobs(settings: Settings, cache: PostgresCache,
@@ -91,7 +93,7 @@ async def lifespan(  # pylint: disable=too-many-locals
     await _ensure_schema(cache)
     application.state.cache = cache
 
-    mistral, nebius = _build_hosted_backends(settings)
+    mistral, hosted = _build_hosted_backends(settings)
 
     nllb = NllbLocalBackend(
         model_name=settings.nllb_model,
@@ -113,18 +115,20 @@ async def lifespan(  # pylint: disable=too-many-locals
         )
 
     breaker = _breaker()
-    spend_cap = SpendCap(daily_cap_usd=settings.spend_cap_usd_daily)
+    spend_cap = PostgresSpendCap(cache.pool, "mistral", settings.spend_cap_usd_daily,
+                                 settings.spend_cap_usd_monthly)
     # Its own breaker and its own budget: Mistral degrading must not close
-    # the door on Nebius, and a bulk translation run must not spend the
-    # budget the assistant's traffic depends on.
-    nebius_breaker = _breaker()
-    nebius_spend_cap = SpendCap(daily_cap_usd=settings.nebius_spend_cap_usd_daily)
+    # the door on the hosted provider, and a bulk translation run must not
+    # spend the budget the assistant's traffic depends on.
+    hosted_breaker = _breaker()
+    hosted_spend_cap = PostgresSpendCap(cache.pool, "hosted", settings.hosted_spend_cap_usd_daily,
+                                        settings.hosted_spend_cap_usd_monthly)
 
     translation = TranslationService(
         cache=cache, mistral=mistral, nllb=nllb,
         mistral_breaker=breaker, mistral_spend_cap=spend_cap,
-        nebius=nebius, nebius_breaker=nebius_breaker,
-        nebius_spend_cap=nebius_spend_cap,
+        hosted=hosted, hosted_breaker=hosted_breaker,
+        hosted_spend_cap=hosted_spend_cap, hosted_cache_key=settings.hosted_cache_key,
     )
     embedding = EmbeddingService(
         cache=cache, mistral=mistral, labse=labse,
@@ -156,7 +160,7 @@ async def lifespan(  # pylint: disable=too-many-locals
         yield
     finally:
         await jobs.stop()
-        for provider in (mistral, nebius):
+        for provider in (mistral, hosted):
             if provider is not None:
                 await provider.aclose()
         await cache.close()
@@ -203,6 +207,7 @@ async def _ensure_schema(cache: PostgresCache) -> None:
             "CREATE INDEX IF NOT EXISTS embeddings_backend_idx ON embeddings (backend)"
         )
         await con.execute(JOBS_SCHEMA_SQL)
+        await con.execute(SPEND_SCHEMA_SQL)
 
 
 def build_app(settings: Settings | None = None) -> FastAPI:

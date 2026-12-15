@@ -1,9 +1,14 @@
-"""Nebius AI Studio chat backend — translation and language identification.
+"""The hosted chat backend — translation, language identification, summaries.
+
+Any provider that serves open models on the OpenAI chat-completions protocol:
+which one, its model, its prices and its key are configuration (HOSTED_* in
+src/infra/config.py), so changing provider is never a change here. Nebius
+served it until 2026-12-15, Verda since.
 
 Why it exists: Mistral is priced for a product that occasionally translates a
-name, not for translating millions of contract titles into 23 languages.
-Nebius serves open models on the same OpenAI-compatible protocol at a
-fraction of the token price, which is what makes a bulk backfill affordable.
+name, not for translating millions of contract titles into 23 languages. Open
+models on the same protocol cost a fraction of that per token, which is what
+makes bulk translation affordable.
 
 Translation only on purpose. Embeddings stay on LaBSE (self-hosted, signed
 mirror, one vector space the consolidator's dedup rules already trust) — a
@@ -45,22 +50,35 @@ from src.infra.metrics import (
 )
 
 
-class NebiusError(Exception):
-    """Non-retriable Nebius failure, or a malformed payload."""
+class HostedError(Exception):
+    """Non-retriable failure of the hosted provider, or a malformed payload."""
 
 
-class NebiusTransientError(Exception):
+class HostedRefused(HostedError):
+    """The provider turned the request down for a reason that is not the text:
+    no credit left (402), a revoked key (401, 403), a model it no longer
+    serves (404). Not retried here, and not the text's fault either: a job
+    hands the text back with its attempts intact (src/services/jobs.py), and
+    the breaker opens, so a provider without credit stops being asked."""
+
+
+class HostedTransientError(Exception):
     """5xx, 429 or a network timeout — retriable by the service."""
 
 
-class NebiusBatchRefused(NebiusError):
-    """Nebius would not create a batch job.
+class HostedBatchRefused(HostedError):
+    """The provider would not create a batch job.
 
     Seen 2026-09-29 as 403 {"detail": "Creating new batch job is temporarily
     unavailable"} while uploads and real-time calls worked: the account can
     lose batch creation on its own. A caller with another way to get the
     work done should take it rather than fail.
     """
+
+
+#: Statuses that mean the provider refused the account or the model, not the
+#: text: payment required, unauthorised, forbidden, no such model.
+REFUSALS = frozenset({401, 402, 403, 404})
 
 
 #: Batch states in which the provider is still working.
@@ -114,7 +132,7 @@ def _lines_of(text: str) -> tuple[list[str], dict[int, tuple[str, str, str]]]:
 
 
 @dataclass
-class NebiusBackend:  # pylint: disable=too-many-instance-attributes
+class HostedBackend:  # pylint: disable=too-many-instance-attributes
     """Configuration bag for one hosted chat model; fields map to env vars."""
 
     api_url: str
@@ -129,6 +147,10 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
     batch_price_output_per_mtok: float = 0.15
     #: Request parameters the model needs beyond the prompt (reasoning_effort).
     chat_extra: dict = field(default_factory=dict)
+    #: The provider's name, for metrics and for where a detection came from.
+    provider: str = "hosted"
+    #: Input served from the provider's prompt cache; None prices it as input.
+    price_cached_input_per_mtok: float | None = None
 
     @classmethod
     def build(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -143,7 +165,9 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
         batch_price_input_per_mtok: float = 0.05,
         batch_price_output_per_mtok: float = 0.15,
         chat_extra: dict | None = None,
-    ) -> "NebiusBackend":
+        provider: str = "hosted",
+        price_cached_input_per_mtok: float | None = None,
+    ) -> "HostedBackend":
         client = httpx.AsyncClient(
             base_url=api_url.rstrip("/"),
             timeout=timeout_s,
@@ -161,6 +185,8 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
             batch_price_input_per_mtok=batch_price_input_per_mtok,
             batch_price_output_per_mtok=batch_price_output_per_mtok,
             chat_extra=dict(chat_extra or {}),
+            provider=provider,
+            price_cached_input_per_mtok=price_cached_input_per_mtok,
         )
 
     async def translate(
@@ -234,8 +260,8 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
     ) -> tuple[dict[str, str], float]:
         data = await self._chat(self.translate_payload(text, source_lang, targets))
         try:
-            translations, usage = parse_translation_response(data, targets, NebiusError)
-        except NebiusError:
+            translations, usage = parse_translation_response(data, targets, HostedError)
+        except HostedError:
             # The JSON did not survive the text — quotes inside a name, as a
             # rule. What that answer cost is spent all the same.
             broken = data.get("usage") or {}
@@ -271,7 +297,7 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
         data = await self._chat(self.translate_payload(text, source_lang, targets, tagged=True))
         usage = data.get("usage") or {}
         self._record_chat_spend(usage)      # spent whether or not the answer reads
-        translations, _usage = parse_tagged_translation_response(data, targets, NebiusError)
+        translations, _usage = parse_tagged_translation_response(data, targets, HostedError)
         return translations, self.actual_chat_usd(usage)
 
     async def summarize_with_cost(
@@ -297,9 +323,9 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
         try:
             summary = clean_summary(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError) as exc:
-            raise NebiusError(f"malformed chat response: {exc}") from exc
+            raise HostedError(f"malformed chat response: {exc}") from exc
         if not summary:
-            raise NebiusError("empty summary")
+            raise HostedError("empty summary")
         return summary, self.actual_chat_usd(usage)
 
     def translate_payload(self, text: str, source_lang: str, targets: list[str],
@@ -328,14 +354,15 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
         return await post_with_retries(
             self.client, "/chat/completions", payload,
             max_retries=self.max_retries,
-            transient_cls=NebiusTransientError, error_cls=NebiusError,
+            transient_cls=HostedTransientError, error_cls=HostedError,
+            refused_cls=HostedRefused, refusals=REFUSALS,
         )
 
     async def detect_with_cost(self, texts: list[str]) -> tuple[list[str | None], float]:
         """Each text's ISO 639-1 code (None where the model gave none), and
         what the call was charged. One call for the whole list."""
         data = await self._chat(self._chat_payload(build_detect_prompt(texts)))
-        codes, usage = parse_detect_response(data, len(texts), NebiusError)
+        codes, usage = parse_detect_response(data, len(texts), HostedError)
         self._record_chat_spend(usage)
         return codes, self.actual_chat_usd(usage)
 
@@ -363,7 +390,7 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
                 "input_file_id": file_id, "endpoint": "/v1/chat/completions",
                 "completion_window": "24h", "metadata": metadata,
             })
-        except NebiusError:
+        except HostedError:
             await self.delete_file(file_id)
             raise
         return resp.json()["id"], file_id
@@ -381,7 +408,7 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
         """Best effort: a file left behind costs storage, not correctness."""
         try:
             await self._send("DELETE", f"/files/{file_id}")
-        except (NebiusError, NebiusTransientError):
+        except (HostedError, HostedTransientError):
             pass
 
     async def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
@@ -391,14 +418,17 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
         try:
             resp = await self.client.request(method, path, **kwargs)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
-            raise NebiusTransientError(f"{method} {path}: {exc}") from exc
+            raise HostedTransientError(f"{method} {path}: {exc}") from exc
         if resp.status_code >= 500 or resp.status_code == 429:
-            raise NebiusTransientError(
+            raise HostedTransientError(
                 f"{method} {path}: status={resp.status_code} body={resp.text[:200]}")
         if resp.status_code == 403 and path == "/batches":
-            raise NebiusBatchRefused(f"status=403 body={resp.text[:200]}")
+            raise HostedBatchRefused(f"status=403 body={resp.text[:200]}")
+        if resp.status_code in REFUSALS:
+            raise HostedRefused(
+                f"{method} {path}: status={resp.status_code} body={resp.text[:200]}")
         if resp.status_code >= 400:
-            raise NebiusError(f"{method} {path}: status={resp.status_code} body={resp.text[:200]}")
+            raise HostedError(f"{method} {path}: status={resp.status_code} body={resp.text[:200]}")
         return resp
 
     async def aclose(self) -> None:
@@ -407,7 +437,7 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
     # ── Spend ─────────────────────────────────────────────────────
 
     def _record_chat_spend(self, usage: dict) -> None:
-        LLM_SPEND_USD.labels(provider="nebius", endpoint="chat").inc(
+        LLM_SPEND_USD.labels(provider=self.provider, endpoint="chat").inc(
             self.actual_chat_usd(usage))
 
     def estimate_chat_usd(self, text_chars: int, n_targets: int) -> float:
@@ -437,7 +467,8 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
 
     def actual_chat_usd(self, usage: dict) -> float:
         """What the last call actually cost, for `SpendCap.finalize`."""
-        return price_usd(usage, self.price_input_per_mtok, self.price_output_per_mtok)
+        return price_usd(usage, self.price_input_per_mtok, self.price_output_per_mtok,
+                         self.price_cached_input_per_mtok)
 
     def estimate_batch_usd(self, text_chars: int, n_targets: int) -> float:
         """Reservation for one batch request, at batch prices.
@@ -461,4 +492,4 @@ class NebiusBackend:  # pylint: disable=too-many-instance-attributes
 
     def record_batch_spend(self, usd: float) -> None:
         """Count a finished batch's cost where every other spend is counted."""
-        LLM_SPEND_USD.labels(provider="nebius", endpoint="batch").inc(usd)
+        LLM_SPEND_USD.labels(provider=self.provider, endpoint="batch").inc(usd)

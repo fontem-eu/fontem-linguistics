@@ -123,7 +123,7 @@ def test_a_title_is_still_one_call():
 
 
 @pytest.mark.parametrize("backend", ["mistral", "nllb-local"])
-def test_only_nebius_writes_summaries(backend):
+def test_only_hosted_writes_summaries(backend):
     r = TestClient(_detect_app(Provider())).post(
         "/summarize", json={"text": "x", "source_lang": "en", "backend": backend})
     assert r.status_code == 400

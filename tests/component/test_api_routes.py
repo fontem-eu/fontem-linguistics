@@ -457,10 +457,10 @@ def test_batch_runs_inside_a_bounded_window(app_and_state):
 def _detect_app(handler):
     """The app with a Nebius backend whose provider is `handler`."""
     from fastapi import FastAPI
-    from src.backends.nebius import NebiusBackend
+    from src.backends.hosted import HostedBackend
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler),
                                base_url="https://nebius.test/v1")
-    nebius = NebiusBackend(
+    hosted = HostedBackend(
         api_url="https://nebius.test/v1", api_key="test-key-never-used",
         chat_model="google/gemma-3-27b-it", timeout_s=5.0, max_retries=0,
         price_input_per_mtok=0.13, price_output_per_mtok=0.40, client=client,
@@ -468,8 +468,8 @@ def _detect_app(handler):
     translation = TranslationService(
         cache=InMemoryCache(), mistral=None, nllb=None,
         mistral_breaker=CircuitBreaker(), mistral_spend_cap=SpendCap(daily_cap_usd=1.0),
-        nebius=nebius, nebius_breaker=CircuitBreaker(failure_threshold=1.0, min_requests=1000),
-        nebius_spend_cap=SpendCap(daily_cap_usd=1.0),
+        hosted=hosted, hosted_breaker=CircuitBreaker(failure_threshold=1.0, min_requests=1000),
+        hosted_spend_cap=SpendCap(daily_cap_usd=1.0),
     )
     app = FastAPI()
     app.include_router(api_router)
@@ -499,7 +499,7 @@ def test_detect_answers_every_text_in_request_order_across_chunks():
     assert r.status_code == 200
     body = r.json()
     assert [x["lang"] for x in body["results"]] == ["fr", "de", "pl"] * 15
-    assert body["model"] == "nebius:google/gemma-3-27b-it"
+    assert body["model"] == "hosted:google/gemma-3-27b-it"
     assert body["cost_usd"] == pytest.approx(3 * (100 * 0.13 + 10 * 0.40) / 1e6)
 
 
@@ -517,7 +517,7 @@ def test_a_failed_chunk_marks_its_own_texts_and_the_rest_still_answer():
     body = TestClient(app).post("/detect", json={"texts": texts}).json()
     langs = [x["lang"] for x in body["results"]]
     assert langs.count(None) == 20 and langs.count("fr") == 5
-    assert all(x["error"].startswith("NebiusError") for x in body["results"] if x["lang"] is None)
+    assert all(x["error"].startswith("HostedError") for x in body["results"] if x["lang"] is None)
 
 
 def test_detect_refuses_an_empty_text_and_a_backend_that_does_not_detect():

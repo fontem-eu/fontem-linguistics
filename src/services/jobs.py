@@ -3,7 +3,7 @@
 A caller that does not need its translations this minute hands over up to a
 few thousand texts at once and polls. Two ways to run a job:
 
-* provider — one Nebius batch: the requests go up as a file, Nebius works
+* provider — one provider batch: the requests go up as a file, the provider works
   through them at half the real-time price and outside our rate limits, and
   a poll that finds the batch finished reads the results back. Texts the
   translation cache already holds are answered from it and never sent.
@@ -28,12 +28,13 @@ from dataclasses import dataclass
 from loguru import logger
 
 from src.backends.mistral import MistralError, MistralTransientError
-from src.backends.nebius import (
+from src.backends.hosted import (
     BATCH_WORKING,
-    NebiusBackend,
-    NebiusBatchRefused,
-    NebiusError,
-    NebiusTransientError,
+    HostedBackend,
+    HostedBatchRefused,
+    HostedRefused,
+    HostedError,
+    HostedTransientError,
 )
 from src.backends.openai_chat import cut_short, parse_translation_response
 from src.cache.jobs import (
@@ -128,7 +129,7 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
     async def submit(self, items: list[JobItem], backend: TranslationBackend,
                      mode: str | None = None) -> JobRecord:
         """Accept a job. Raises ValueError for a malformed one, JobRefused
-        when the budget is spent, NebiusBatchRefused when ``mode="provider"``
+        when the budget is spent, HostedBatchRefused when ``mode="provider"``
         and the provider will not take it."""
         _validate(items)
         wanted = mode or self.mode
@@ -141,18 +142,20 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
                 raise ValueError("summaries are made here, never in a provider batch")
             return await self._submit_realtime(items, backend)
         if any("\n" in i.text.strip() for i in items):
-            # Such a text goes a line at a time (NebiusBackend._by_line);
+            # Such a text goes a line at a time (HostedBackend._by_line);
             # a batch line is one request for the whole text.
             if wanted == PROVIDER:
                 raise ValueError("texts of several lines are translated here, a line at a time, "
                                  "never in a provider batch")
             return await self._submit_realtime(items, backend)
         if wanted == PROVIDER:
-            return await self._submit_provider(items, backend, self._nebius(backend))
+            return await self._submit_provider(items, backend, self._hosted(backend))
         if wanted == AUTO and self._provider_ready(backend):
             try:
-                return await self._submit_provider(items, backend, self._nebius(backend))
-            except NebiusBatchRefused as exc:
+                return await self._submit_provider(items, backend, self._hosted(backend))
+            except (HostedBatchRefused, HostedRefused) as exc:
+                # Refused, or a provider with no batch API at all (404 on
+                # /files): the work is done here instead.
                 self._provider_refused_until = self._clock() + self.provider_retry_s
                 TRANSLATION_JOBS.labels(mode=PROVIDER, event="refused").inc()
                 logger.warning("provider refused a batch, running jobs here for {:.0f}s: {}",
@@ -160,23 +163,23 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
         return await self._submit_realtime(items, backend)
 
     def _provider_ready(self, backend: TranslationBackend) -> bool:
-        return (backend is TranslationBackend.NEBIUS and self.translation.nebius is not None
+        return (backend is TranslationBackend.HOSTED and self.translation.hosted is not None
                 and self._clock() >= self._provider_refused_until)
 
-    def _nebius(self, backend: TranslationBackend) -> NebiusBackend:
-        if backend is not TranslationBackend.NEBIUS:
-            raise ValueError("provider batches are served by the nebius backend only")
-        if self.translation.nebius is None or self.translation.nebius_spend_cap is None:
-            raise BackendUnavailable("nebius backend not configured")
-        return self.translation.nebius
+    def _hosted(self, backend: TranslationBackend) -> HostedBackend:
+        if backend is not TranslationBackend.HOSTED:
+            raise ValueError("provider batches are served by the hosted backend only")
+        if self.translation.hosted is None or self.translation.hosted_spend_cap is None:
+            raise BackendUnavailable("hosted backend not configured")
+        return self.translation.hosted
 
     async def _submit_realtime(self, items: list[JobItem],
                                backend: TranslationBackend) -> JobRecord:
-        caps = {TranslationBackend.NEBIUS: self.translation.nebius_spend_cap,
+        caps = {TranslationBackend.HOSTED: self.translation.hosted_spend_cap,
                 TranslationBackend.MISTRAL: self.translation.mistral_spend_cap}
         cap = caps.get(backend)
-        if cap is not None and cap.spent_usd >= cap.daily_cap_usd:
-            raise JobRefused(f"daily cap ${cap.daily_cap_usd:.2f} already spent")
+        if cap is not None and (spent := await cap.exhausted()):
+            raise JobRefused(spent)
         job = await self.store.insert(JobRecord(
             job_id=_new_id(), mode=REALTIME, backend=backend.value, status=QUEUED, items=items))
         TRANSLATION_JOBS.labels(mode=REALTIME, event="submitted").inc()
@@ -184,7 +187,7 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
         return job
 
     async def _submit_provider(self, items: list[JobItem], backend: TranslationBackend,
-                               nebius: NebiusBackend) -> JobRecord:
+                               hosted: HostedBackend) -> JobRecord:
         prefilled, todo = await self._from_cache(items, backend)
         job_id = _new_id()
         if not todo:
@@ -193,18 +196,18 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
                 items=items, prefilled=prefilled))
             return await self.store.finish(job_id, status=COMPLETED, results=prefilled,
                                            cost_usd=0.0) or job
-        cap = self.translation.nebius_spend_cap
-        assert cap is not None  # _nebius checked it
-        estimate = sum(nebius.estimate_batch_usd(len(i.text), len(i.targets)) for i in todo)
+        cap = self.translation.hosted_spend_cap
+        assert cap is not None  # _hosted checked it
+        estimate = sum(hosted.estimate_batch_usd(len(i.text), len(i.targets)) for i in todo)
         try:
             await cap.reserve(estimate)
         except SpendCapExceeded as exc:
             raise JobRefused(str(exc)) from exc
         try:
-            batch_id, file_id = await nebius.submit_batch(
-                [nebius.batch_line(i.id, i.text, i.source_lang, i.targets) for i in todo],
+            batch_id, file_id = await hosted.submit_batch(
+                [hosted.batch_line(i.id, i.text, i.source_lang, i.targets) for i in todo],
                 {"job_id": job_id})
-        except (NebiusError, NebiusTransientError):
+        except (HostedError, HostedTransientError):
             await cap.release(estimate)
             raise
         logger.info("job {}: provider batch {} with {} of {} items (${:.4f} reserved)",
@@ -245,8 +248,8 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
             return await self._refresh_provider(job)
 
     async def _refresh_provider(self, job: JobRecord) -> JobRecord:
-        nebius = self._nebius(TranslationBackend(job.backend))
-        batch = await nebius.get_batch(job.provider_batch_id or "")
+        hosted = self._hosted(TranslationBackend(job.backend))
+        batch = await hosted.get_batch(job.provider_batch_id or "")
         state = batch.get("status")
         if state in BATCH_WORKING:
             if job.status == QUEUED and state != "validating":
@@ -255,7 +258,7 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
             return job
         by_id = {i.id: i for i in job.items}
         results = {r.id: r for r in job.prefilled}
-        answered = await self._read_batch_files(batch, by_id, nebius, results)
+        answered = await self._read_batch_files(batch, by_id, hosted, results)
         if state != "completed" and not answered:
             TRANSLATION_JOBS.labels(mode=PROVIDER, event="failed").inc()
             await self._settle(job, 0.0)
@@ -264,7 +267,7 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
         for item in job.items:
             results.setdefault(item.id, ItemResult(
                 item.id, error=f"provider batch {state} without this item", retryable=True))
-        retagged = await _retag_unreadable(results, by_id, nebius)
+        retagged = await _retag_unreadable(results, by_id, hosted)
         ordered = [results[i.id] for i in job.items]
         prefilled = {r.id for r in job.prefilled}
         for r in ordered:
@@ -275,7 +278,7 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
                     self.translation.cache_backend(TranslationBackend(job.backend)),
                     r.translations)
         cost = sum(r.cost_usd for r in ordered)
-        nebius.record_batch_spend(cost - retagged)      # the retries were chat calls
+        hosted.record_batch_spend(cost - retagged)      # the retries were chat calls
         await self._settle(job, cost)
         _count_items(PROVIDER, ordered)
         TRANSLATION_JOBS.labels(mode=PROVIDER, event="completed").inc()
@@ -284,15 +287,15 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
         return await self._finished(job, COMPLETED, ordered, cost, None)
 
     @staticmethod
-    async def _read_batch_files(batch: dict, by_id: dict[str, JobItem], nebius: NebiusBackend,
+    async def _read_batch_files(batch: dict, by_id: dict[str, JobItem], hosted: HostedBackend,
                                 results: dict[str, ItemResult]) -> int:
         """Add the output and error files' answers to ``results``; how many."""
         answered = 0
         for file_id in (batch.get("output_file_id"), batch.get("error_file_id")):
             if not file_id:
                 continue
-            for line in await nebius.file_lines(file_id):
-                result = _line_result(line, by_id, nebius)
+            for line in await hosted.file_lines(file_id):
+                result = _line_result(line, by_id, hosted)
                 if result is not None and result.id not in results:
                     results[result.id] = result
                     answered += 1
@@ -301,7 +304,7 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
     async def _settle(self, job: JobRecord, cost: float) -> None:
         """Replace today's reservation with the real cost. A reservation made
         on an earlier day, or by a pod since restarted, is no longer held."""
-        cap = self.translation.nebius_spend_cap
+        cap = self.translation.hosted_spend_cap
         if cap is not None and job.reserved_on == _today():
             await cap.finalize(job.reserved_usd, cost)
 
@@ -406,9 +409,14 @@ class TranslationJobs:  # pylint: disable=too-many-instance-attributes
                                       cost_usd=result.cost_usd)
                 except (SpendCapExceeded, BackendUnavailable) as exc:
                     return ItemResult(item.id, error=_describe(exc), retryable=True)
-                except (CircuitOpen, NebiusTransientError, MistralTransientError) as exc:
+                except (CircuitOpen, HostedTransientError, MistralTransientError) as exc:
                     last = exc
-                except (NebiusError, MistralError, ValueError) as exc:
+                except HostedRefused as exc:
+                    # The provider refused the account (no credit, revoked
+                    # key, model withdrawn), not the text: it goes back with
+                    # its attempts intact, as when the budget is spent.
+                    return ItemResult(item.id, error=_describe(exc), retryable=True)
+                except (HostedError, MistralError, ValueError) as exc:
                     return ItemResult(item.id, error=_describe(exc))
             if attempt + 1 < _ITEM_ATTEMPTS:
                 await asyncio.sleep(self.backoff_s * 2 ** attempt)
@@ -429,7 +437,7 @@ def _validate(items: list[JobItem]) -> None:
 
 
 def _line_result(line: dict, by_id: dict[str, JobItem],
-                 nebius: NebiusBackend) -> ItemResult | None:
+                 hosted: HostedBackend) -> ItemResult | None:
     """One line of a batch's output or error file, or None for a line that
     names no item of this job."""
     item = by_id.get(str(line.get("custom_id")))
@@ -442,13 +450,13 @@ def _line_result(line: dict, by_id: dict[str, JobItem],
         return ItemResult(item.id, error=f"provider status={code}: {detail}"[:300],
                           retryable=_retryable(code, error))
     try:
-        translations, usage = parse_translation_response(body, item.targets, NebiusError)
-    except NebiusError as exc:
+        translations, usage = parse_translation_response(body, item.targets, HostedError)
+    except HostedError as exc:
         return _UnreadableAnswer(item.id, error=_describe(exc),
-                                 cost_usd=nebius.batch_chat_usd(body.get("usage") or {}))
+                                 cost_usd=hosted.batch_chat_usd(body.get("usage") or {}))
     if cut_short(item.text, translations):
-        return _UnreadableAnswer(item.id, translations, cost_usd=nebius.batch_chat_usd(usage))
-    return ItemResult(item.id, translations, cost_usd=nebius.batch_chat_usd(usage))
+        return _UnreadableAnswer(item.id, translations, cost_usd=hosted.batch_chat_usd(usage))
+    return ItemResult(item.id, translations, cost_usd=hosted.batch_chat_usd(usage))
 
 
 @dataclass
@@ -459,7 +467,7 @@ class _UnreadableAnswer(ItemResult):
 
 
 async def _retag_unreadable(results: dict[str, ItemResult], by_id: dict[str, JobItem],
-                            nebius: NebiusBackend) -> float:
+                            hosted: HostedBackend) -> float:
     """Ask every unreadable line again now, tagged (see
     `build_tagged_translate_prompt`) — a line that only cut some
     translations short, for those languages alone — in place in
@@ -472,15 +480,15 @@ async def _retag_unreadable(results: dict[str, ItemResult], by_id: dict[str, Job
         item = by_id[item_id]
         try:
             if broken.translations:     # read, but with translations cut short
-                translations, cost = await nebius.ask_short_again(
+                translations, cost = await hosted.ask_short_again(
                     item.text, item.source_lang, broken.translations, "batch")
             else:
                 TRANSLATION_TAGGED_RETRIES.labels(path="batch").inc()
-                translations, cost = await nebius.translate_tagged_with_cost(
+                translations, cost = await hosted.translate_tagged_with_cost(
                     item.text, item.source_lang, item.targets)
-        except (NebiusError, NebiusTransientError) as exc:
+        except (HostedError, HostedTransientError) as exc:
             results[item_id] = ItemResult(item_id, error=_describe(exc), cost_usd=broken.cost_usd,
-                                          retryable=isinstance(exc, NebiusTransientError))
+                                          retryable=isinstance(exc, HostedTransientError))
             continue
         spent += cost
         results[item_id] = ItemResult(item_id, translations, cost_usd=broken.cost_usd + cost)
