@@ -42,6 +42,8 @@ hostedBatchPriceOutputPerMtok: "0.60"
 # in Postgres across pods and restarts. 0: no monthly limit.
 hostedSpendCapUsdDaily: "10.0"
 hostedSpendCapUsdMonthly: "0"
+# Requests a minute the provider may be sent from this service; 0: no limit.
+hostedMaxRequestsPerMinute: "0"
 # Translation jobs (POST /translate/jobs): "auto" = a provider batch, run here
 # in real time while the provider refuses batches or has no batch API.
 # Realtime jobs share this many provider calls.

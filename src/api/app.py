@@ -62,6 +62,7 @@ def _build_hosted_backends(
             chat_extra=settings.hosted_chat_extra,
             provider=settings.hosted_provider,
             price_cached_input_per_mtok=settings.hosted_price_cached_input_per_mtok,
+            max_requests_per_minute=settings.hosted_max_requests_per_minute,
         )
     return mistral, hosted
 

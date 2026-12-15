@@ -67,6 +67,11 @@ class Settings(BaseSettings):
         default_factory=lambda: {"reasoning_effort": "none"},
         validation_alias=AliasChoices("HOSTED_CHAT_EXTRA", "NEBIUS_CHAT_EXTRA",
                                       "hosted_chat_extra"))
+    # Requests a minute the hosted provider may be sent (0: no limit). Verda
+    # allows 100 per account, which the assistant's key may share.
+    hosted_max_requests_per_minute: int = Field(
+        default=0, ge=0, validation_alias=AliasChoices(
+            "HOSTED_MAX_REQUESTS_PER_MINUTE", "hosted_max_requests_per_minute"))
     hosted_timeout_s: float = Field(
         default=120.0, validation_alias=AliasChoices("HOSTED_TIMEOUT_S", "NEBIUS_TIMEOUT_S",
                                                      "hosted_timeout_s"))
